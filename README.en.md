@@ -8,7 +8,9 @@ MQD uses MAXScript and native C++ plugins to place vertices on a reference surfa
 
 Source code is available under a custom free-use license. **Use in paid modeling work and company projects is allowed; selling or charging for the plugin or modified versions, or incorporating its code into a paid plugin/software product, is not.** See [LICENSE](LICENSE). This is not an MIT/GPL or OSI-approved open-source license.
 
-Current release: **v1.1.0**, with a session-scoped **Tab settings toggle**, subdivision-stack adaptation, warmer tool entry/exit and independent native AutoWeld Undo. See the [changelog](CHANGELOG.md).
+**[Download the v1.2.0 installer](https://github.com/amanter-Zthen/MayaQuadDraw_Max2024/releases/download/v1.2.0/MayaQuadDraw_Max2024_v1.2.0.mzp)** · [SHA-256](https://github.com/amanter-Zthen/MayaQuadDraw_Max2024/releases/download/v1.2.0/MayaQuadDraw_Max2024_v1.2.0.sha256) · [Changelog](CHANGELOG.md)
+
+This release adds continuous Shift Relax with a larger brush, faster picking and drag starts, and immediate viewport updates after filling a face.
 
 > [!WARNING]
 > **MODIFIER COMPATIBILITY — READ BEFORE USE**
@@ -29,7 +31,7 @@ Current release: **v1.1.0**, with a session-scoped **Tab settings toggle**, subd
 | UI and testing | Chinese parameter UI; interaction testing used Chinese Max |
 | Maya installation | Not required |
 
-Other Max major versions require a matching SDK build and separate validation. The included DLX files should not be assumed compatible with them.
+Other Max major versions require a matching SDK build and separate validation. Use the included DLX with 3ds Max 2024 only.
 
 ## Download and install
 
@@ -52,16 +54,20 @@ Use a scene copy for initial and post-upgrade checks. Local upgrade testing does
 | Ctrl+Shift-drag a boundary | Loop extension |
 | Ctrl-click an edge | Insert a loop |
 | Ctrl+Alt-click a component | Delete that vertex, edge or face |
-| Shift-drag an internal region | Relax; brush feel still has room for improvement |
+| Shift-drag an internal region | Continuous Relax, 72 px default radius, one Undo per changed stroke |
 | Tab in the drawing viewport | Show/hide settings without ending drawing; released outside MQD |
 | Ctrl+Z / Ctrl+Y | Native Undo/Redo; movement followed by AutoWeld uses two history entries |
 | Right-click, leave the tool or select an upper modifier | End MQD without later pulling focus back from the new host context |
 
-Quad creation chooses one nearest-four set. If that set fails the geometry/topology checks, it produces no preview rather than substituting a more distant combination. Commit revalidates the displayed IDs and prepared winding. Additional checks cover surface layers, duplicate faces, occupied edges, local crossings and the final face direction.
+### Continuous Relax and hole filling
+
+Hold **Shift** and drag inside the mesh. Short passes refine a local area. Longer sweeps sample the path between pointer events, and holding still adds no extra smoothing. Release the mouse button or Shift to finish the stroke. Press **Tab** to change the brush. The default radius is **72 logical viewport pixels** (144 px diameter), with focus 50 and strength 1. Set the radius to 36 for the smaller brush.
+
+Press Shift while hovering over a hole to preview it. A unique four-edge hole uses its actual rim, including clicks just inside a corner or edge. Ordinary loose points use the nearest four. MQD checks the previewed vertex order, surface layer, neighboring edges, crossings and face orientation before committing. A successful fill immediately redraws the changed viewport area.
 
 **AutoWeld Undo order:** the first Undo restores the welded-away vertex/topology, and the second restores the preceding move. A move without a weld remains one step. Ordinary Undo can continue a valid drawing session; after exit or selecting another modifier, Undo does not reactivate MQD.
 
-## v1.1.0: edit the base cage with a subdivision result above it
+## Edit the base cage with a subdivision result above it
 
 ![MQD v1.1.0 in 3ds Max 2024: an Editable Poly control cage is edited beneath an OpenSubdiv modifier, with control vertices and subdivided boundaries visible](docs/images/v1.1.0-opensubdiv.png)
 
@@ -98,15 +104,13 @@ These are actual-use screenshots with a slight viewpoint change between the befo
 - **Native surface controls:** Max PolyDraw's numeric **Offset** remains available for drawing at a distance from the reference surface, alongside the existing Pick workflow.
 - **Max-oriented candidate rules:** an invalid nearest-four set produces no candidate instead of a substitute using more distant points; additional checks cover orientation, duplicate faces and local crossings.
 
-Surface offset is **not exclusive to MQD**: Maya Quad Draw also has Surface Offset. Previewing faces and filling triangular holes are Maya-inspired workflow features, not claims of invention. MQD is not a complete replacement for Maya Quad Draw, and Relax feel still has room for improvement. See the [bilingual workflow comparison](docs/WORKFLOW_COMPARISON.md) for trade-offs, official references and implementation pointers.
+Surface offset is **not exclusive to MQD**: Maya Quad Draw also has Surface Offset. Previewing faces and filling triangular holes are Maya-inspired workflow features, not claims of invention. MQD uses its own path sampling and surface projection for Relax. See the [bilingual workflow comparison](docs/WORKFLOW_COMPARISON.md) for trade-offs, official references and implementation pointers.
 
 ## Versions and validation
 
-The current product release is **v1.1.0**, runtime `1.1.0-max2024`, bridge `0.17.9-max2024-v16-settings-tab` and Relax adapter `0.20.1-max2024-sdk-paint-deform-base-object`. Product and internal implementation version numbers serve different purposes. This release does not redesign the Relax algorithm or brush feel.
+MQD **v1.2.0** uses runtime `1.2.0-max2024` and bridge `0.17.15-max2024-v16-interaction` with the integrated V21 Relax brush.
 
-Candidate-stage checks covered 108 subdivision-adapter assertions, 292 lifecycle assertions, 96 weld-geometry and 63 weld-boundary assertions, plus 31 Tab UI/exit/reentry assertions, each with zero failures within its stated scope. The author also reported normal subdivision, modifier switching, two-step weld Undo and Tab trial behavior. Portable tests cover 121 candidate-rule, 71 depth-numerics and 138 Tab-policy checks. These are separate scoped results, not one universal certification. Untested stacks, special GPU modes and sustained complex-scene behavior remain unqualified. [Testing details](docs/TESTING.md).
-
-The installed v1.1.0 was cold-started on the existing test machine: **81 face-regression checks and 31 settings/lifecycle checks passed**, and the runtime/DLX paths were verified in the installed user directory. This is upgrade/cold-start validation, not a clean-machine MZP installation/uninstallation certification.
+The candidate passed 62 interaction checks and six fixed-view redraw cases in 3ds Max 2024.2, plus 483 native checks and 86 static checks. Entering from an upper modifier still incurs the cost of switching stack levels in Max. See [testing details](docs/TESTING.md) for the scope and limitations.
 
 ## Source and development
 
@@ -115,7 +119,7 @@ The installed v1.1.0 was cold-started on the existing test machine: **81 face-re
 - `tests`: portable rule tests and Max runtime self-test.
 - `tools`: native build, package validation and release packaging scripts.
 
-V16 includes the V15 input-bridge source as a build dependency. Installation deploys V16 and Relax V20 only. Supply your own licensed Max installation and SDK; third-party SDK files are not distributed. See [build instructions](docs/BUILD.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
+The single V16 DLX includes the V15 input source and V21 brush headers. Supply your own licensed Max installation and SDK; third-party SDK files are not distributed. See [build instructions](docs/BUILD.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
 
 ## Feedback and contributions
 

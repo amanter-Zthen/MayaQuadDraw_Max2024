@@ -12,7 +12,6 @@
         #("payload\\MayaQuadDraw_Max2024\\runtime\\MayaQuadDraw_CandidatePreview.ms", rootPath+"runtime\\MayaQuadDraw_CandidatePreview.ms"),
         #("payload\\MayaQuadDraw_Max2024\\runtime\\MayaQuadDraw_Recognizer.ms", rootPath+"runtime\\MayaQuadDraw_Recognizer.ms"),
         #("payload\\MayaQuadDraw_Max2024\\plugins\\MayaQuadDrawNativeBridge_v16.dlx", rootPath+"plugins\\MayaQuadDrawNativeBridge_v16.dlx"),
-        #("payload\\MayaQuadDraw_Max2024\\plugins\\MayaQuadDrawInternalRelax_v20.dlx", rootPath+"plugins\\MayaQuadDrawInternalRelax_v20.dlx"),
         #("startup\\MayaQuadDraw_Max2024_Startup.ms", (getDir #userStartupScripts)+"\\MayaQuadDraw_Max2024_Startup.ms"),
         #("macro\\MayaQuadDraw_Max2024.mcr", (getDir #userMacros)+"\\MayaQuadDraw_Max2024.mcr"),
         #("Uninstall_MayaQuadDraw_Max2024.ms", rootPath+"Uninstall_MayaQuadDraw_Max2024.ms"),
@@ -31,9 +30,10 @@
         local versionValue = (maxVersion())[1]
         if versionValue < 26000 or versionValue >= 27000 do throw "此安装包仅适用于 3ds Max 2024。"
         local loadedBridge = try (globalVars.get #MQDNativeV15BridgeVersion) catch (undefined)
+        local loadedV16 = try (globalVars.get #MQDNativeV16BridgeVersion) catch (undefined)
         local loadedRelax = try (globalVars.get #MQDInternalRelaxV20BridgeVersion) catch (undefined)
         local loadedRelaxStep = try (globalVars.get #MQDInternalRelaxV20Step) catch (undefined)
-        if loadedBridge != undefined or loadedRelax != undefined or loadedRelaxStep != undefined do
+        if loadedBridge != undefined or loadedV16 != undefined or loadedRelax != undefined or loadedRelaxStep != undefined do
             throw "MQD 原生插件已在当前 Max 中加载。请保存场景并重启 Max，暂时不要启动 MQD，再运行安装包。"
         for entry in entries do
             if not doesFileExist (packageRoot+entry[1]) do throw ("安装包缺少文件："+entry[1])

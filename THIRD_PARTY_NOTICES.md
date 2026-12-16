@@ -6,6 +6,6 @@ MQD 使用 Autodesk 3ds Max 的 MAXScript、PolyDraw、Editable Poly 和 Painter
 
 仓库不提供 Autodesk 程序二进制、SDK 头文件/库/样例文件，或第三方反编译输出。`source/native` 是本项目的集成实现；代码中的接口名、技术引用和算法来源说明不意味着授予第三方产品或代码的权利。
 
-预编译的两个 DLX 是 MQD 插件构建产物。源码仓库保留 V15 输入桥接实现，因为 V16 编译时需要它；发布安装器仅安装 V16 和 Relax V20。
+本版预编译的 `MayaQuadDrawNativeBridge_v16.dlx` 是 MQD 的构建产物，编译时包含 V15 输入桥接实现和 V21 连续松弛头文件。V20 工程仅用于历史对照。
 
 Maya、3ds Max、Autodesk、Microsoft、Windows 及 Visual Studio 等名称或商标归各自权利人所有。

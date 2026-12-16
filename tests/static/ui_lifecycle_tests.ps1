@@ -10,6 +10,8 @@ function Confirm([string]$label, [bool]$condition) {
 }
 $stateOffset = $core.IndexOf('struct MayaQuadDrawR6State')
 Confirm 'Core state exists' ($stateOffset -gt 0)
+Confirm 'Brush default radius is 72 logical px' ($core.Contains('relaxRadius = 72.0,') -and $core.Contains('range:[1.0,500.0,72.0]'))
+Confirm 'Cursor and stroke share the configured radius' ($core.Contains('local r = MayaQuadDrawUIState.relaxRadius') -and $core.Contains('beginFn ownerNode targetNode settings.relaxRadius settings.relaxFocus settings.relaxStrength'))
 Confirm 'Modeling lifecycle never opens UI' (!$core.Substring($stateOffset).Contains('MayaQuadDrawUI_Open('))
 Confirm 'Modeling exit preserves explicit settings window' (!$core.Substring($stateOffset).Contains('MayaQuadDrawUI_Close()') -and !$startup.Contains('MayaQuadDrawUI_Close()'))
 Confirm 'Open state comes from live floater' ($core.Contains('MayaQuadDrawUIFloater.open'))

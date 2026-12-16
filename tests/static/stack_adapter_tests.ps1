@@ -22,9 +22,9 @@ Confirm 'Suppresses final-mesh node ticks when stacked' ($core.Contains('ownerNo
 $bridge = Get-Content -LiteralPath (Join-Path $repo 'source/native/MayaQuadDrawNativeBridgeV16/MayaQuadDrawNativeBridgeV16.cpp') -Raw
 $bridgeVersion = [regex]::Match($bridge, '#define MQD_NATIVE_BRIDGE_VERSION_STRING _T\("([^"]+)"\)').Groups[1].Value
 Confirm 'Checks loaded native bridge identity' ($bridgeVersion -ne '' -and $core.Contains('v16VersionFn() == "'+$bridgeVersion+'"'))
-Confirm 'Checks loaded Relax adapter identity' ($core.Contains('internalRelaxVersionFn() == "0.20.1-max2024-sdk-paint-deform-base-object"'))
-foreach ($relative in @('source/native/MayaQuadDrawNativeBridgeV15/MayaQuadDrawNativeBridgeV15.cpp','source/native/MayaQuadDrawInternalRelaxV20/MayaQuadDrawInternalRelaxV20.cpp')) {
-    $s = Get-Content -LiteralPath (Join-Path $repo $relative) -Raw
-    Confirm ($relative+': native base resolver') ($s.Contains('object = object != nullptr ? object->FindBaseObject() : nullptr;'))
-}
+Confirm 'Bridge provides both stroke and hover' ($bridge.Contains('MayaQuadDrawInternalRelaxV21/RelaxStroke.h') -and $bridge.Contains('MayaQuadDrawInternalRelaxV21/RelaxHover.h') -and $core.Contains('(globalVars.get #MQDRelaxHover) != undefined'))
+$v15 = Get-Content -LiteralPath (Join-Path $repo 'source/native/MayaQuadDrawNativeBridgeV15/MayaQuadDrawNativeBridgeV15.cpp') -Raw
+$stroke = Get-Content -LiteralPath (Join-Path $repo 'source/native/MayaQuadDrawInternalRelaxV21/RelaxStroke.h') -Raw
+Confirm 'Bridge resolves base Editable Poly' ($v15.Contains('object = object != nullptr ? object->FindBaseObject() : nullptr;'))
+Confirm 'Relax edits base, tracks its identity and notifies the stack' ($stroke.Contains('EPolyFromNode(owner)') -and $stroke.Contains('obj->FindBaseObject()') -and $stroke.Contains('baseOf(owner)!=Animatable::GetAnimByHandle(base_)') -and $stroke.Contains('ep.LocalDataChanged(GEOM_CHANNEL)'))
 Write-Output "Stack adapter static checks=$checks failures=0. This verifies routing, not native interaction or crash freedom."

@@ -21,6 +21,7 @@
 #include <maxscript/foundation/ValueHolderMember.h>
 #include <maxscript/foundation/functions.h>
 #include <maxscript/foundation/numbers.h>
+#include <maxscript/foundation/3dmath.h>
 #include <maxscript/foundation/strings.h>
 #include <maxscript/kernel/exceptions.h>
 
@@ -58,6 +59,9 @@ namespace
     UINT_PTR g_sessionTimerId = 0;
     int g_sessionPendingFlags = 0;
     constexpr int kSettingsTabRequest = 4;
+    constexpr int kRelaxShiftReleased = 8;
+    constexpr int kPreviewAtRest = 16;
+    constexpr int kShiftClickPending = 32;
     HHOOK g_settingsTabHook = nullptr;
     mqd::SettingsTabKeyState g_settingsTabKey;
     bool g_settingsTabPendingToggle = false;
@@ -85,6 +89,7 @@ namespace
         bool buttonDown = false;
         bool crossedThreshold = false;
         bool moveHintAtPress = false;
+        bool checkedOrigin = false;
         bool shiftAtPress = false;
         bool ctrlAtPress = false;
         bool altAtPress = false;
@@ -565,37 +570,6 @@ namespace
         return path;
     }
 
-    void WriteCallbackLog(long long callbackCount, int argCount)
-    {
-        const std::wstring path = CallbackLogPath();
-        HANDLE file = CreateFileW(
-            path.c_str(),
-            GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        if (file == INVALID_HANDLE_VALUE)
-        {
-            return;
-        }
-
-        char buffer[256]{};
-        const int length = sprintf_s(
-            buffer,
-            "callback.count=%lld\r\ncallback.argCount=%d\r\ncallback.threadId=%lu\r\ncallback.return=false\r\n",
-            callbackCount,
-            argCount,
-            GetCurrentThreadId());
-        DWORD written = 0;
-        if (length > 0)
-        {
-            WriteFile(file, buffer, static_cast<DWORD>(length), &written, nullptr);
-            FlushFileBuffers(file);
-        }
-        CloseHandle(file);
-    }
 
     void AppendCallbackLog(const char* text)
     {
@@ -615,7 +589,6 @@ namespace
 
         DWORD written = 0;
         WriteFile(file, text, static_cast<DWORD>(strlen(text)), &written, nullptr);
-        FlushFileBuffers(file);
         CloseHandle(file);
     }
 
@@ -682,24 +655,6 @@ namespace
         }
     }
 
-    void WriteProtocolEvent(
-        long long callbackCount,
-        const std::vector<std::wstring>& arguments,
-        Value* result)
-    {
-        if (callbackCount > 400)
-        {
-            return;
-        }
-
-        std::wstring line = L"event=" + std::to_wstring(callbackCount);
-        for (size_t index = 0; index < arguments.size(); ++index)
-        {
-            line += L" arg" + std::to_wstring(index) + L"=" + arguments[index];
-        }
-        line += L" result=" + ValueRepresentation(result) + L"\r\n";
-        AppendCallbackLog(line);
-    }
 
     void ResetPressCapture()
     {
@@ -915,6 +870,22 @@ namespace
             GetCOREInterface()->GetCommandMode() == g_sessionCommand;
     }
 
+    // Maximizing a view or changing the active pane can replace its HWND.
+    // Rebind only while idle. A press belongs to the view in which it began.
+    bool EnsureActiveViewport()
+    {
+        if (!OwnsSessionCommand()) return false;
+        auto& vp = GetCOREInterface()->GetActiveViewExp();
+        if (!vp.IsAlive()) return false;
+        HWND next = vp.GetHWnd();
+        if (next == nullptr || !IsWindow(next)) return false;
+        if (next == g_hookedViewport) return true;
+        if (g_press.buttonDown || g_activeGesture != GestureRoute::None ||
+            GetWindowThreadProcessId(next, nullptr) != GetCurrentThreadId()) return false;
+        g_hoverMoveHint = false;
+        return InstallPressHook();
+    }
+
     bool SettingsTabOwnsFocus()
     {
         // Exact native input-window focus excludes spinners, the Listener,
@@ -940,6 +911,17 @@ namespace
         g_sessionTimerId = 0;
         int flags = g_sessionPendingFlags;
         g_sessionPendingFlags = 0;
+        if ((flags & kPreviewAtRest) && (flags!=kPreviewAtRest || !SettingsTabOwnsFocus() ||
+            SettingsTabBusy() || !(GetKeyState(VK_SHIFT)&0x8000) ||
+            ((GetKeyState(VK_CONTROL)|GetKeyState(VK_MENU)) & 0x8000)))
+            flags &= ~kPreviewAtRest;
+        if ((flags & kRelaxShiftReleased) && g_press.valid && g_press.shiftAtPress &&
+            g_press.buttonDown && !g_press.crossedThreshold && !g_press.ctrlAtPress && !g_press.altAtPress)
+        {
+            // Preserve click ownership in Core: it must finish an early brush
+            // but keep an already displayed face until its mouse-up.
+            flags |= kShiftClickPending;
+        }
         HWND settingsFocus = nullptr;
         if ((flags & kSettingsTabRequest) != 0)
         {
@@ -983,6 +965,21 @@ namespace
         if (code == HC_ACTION && removeFlag == PM_REMOVE && messagePtr != 0)
         {
             auto* message = reinterpret_cast<MSG*>(messagePtr);
+            if (message->message == WM_LBUTTONDOWN && message->hwnd != g_hookedViewport &&
+                OwnsSessionCommand() && message->hwnd == GetCOREInterface()->GetActiveViewExp().GetHWnd())
+                EnsureActiveViewport();
+            if (message->message == WM_KEYDOWN && message->wParam == VK_TAB)
+                EnsureActiveViewport();
+            // Observe only. Never consume Shift or call scripts in this hook.
+            if (message->message == WM_KEYDOWN && (message->wParam == VK_SHIFT ||
+                message->wParam == VK_LSHIFT || message->wParam == VK_RSHIFT) &&
+                !(message->lParam & (static_cast<LPARAM>(1) << 30)) && SettingsTabOwnsFocus() &&
+                !SettingsTabBusy())
+                RequestSessionCheck(kPreviewAtRest);
+            if (message->message == WM_KEYUP && (message->wParam == VK_SHIFT ||
+                message->wParam == VK_LSHIFT || message->wParam == VK_RSHIFT) &&
+                OwnsSessionCommand() && !(GetKeyState(VK_SHIFT) & 0x8000))
+                RequestSessionCheck(kRelaxShiftReleased);
             if ((message->message == WM_KEYDOWN || message->message == WM_KEYUP) && message->wParam == VK_TAB)
             {
                 const bool inScope = SettingsTabOwnsFocus() && message->hwnd == g_hookedViewport;
@@ -1158,12 +1155,47 @@ def_visible_primitive(MQDNativeV15RelaxStep, "MQDNativeV15RelaxStep");
 def_visible_primitive(MQDNativeV15RelaxEnd, "MQDNativeV15RelaxEnd");
 def_visible_primitive(MQDNativeV15RelaxCancel, "MQDNativeV15RelaxCancel");
 def_visible_primitive(MQDNativeV15ShiftDown, "MQDNativeV15ShiftDown");
+def_visible_primitive(MQDNativeRelaxPointer, "MQDNativeRelaxPointer");
 def_visible_primitive(MQDNativeV16SessionBegin, "MQDNativeV16SessionBegin");
 def_visible_primitive(MQDNativeV16SessionRequest, "MQDNativeV16SessionRequest");
 def_visible_primitive(MQDNativeV16SessionEnd, "MQDNativeV16SessionEnd");
 def_visible_primitive(MQDNativeV16SessionOwnsCommand, "MQDNativeV16SessionOwnsCommand");
 def_visible_primitive(MQDNativeV16SessionResetInput, "MQDNativeV16SessionResetInput");
 def_visible_primitive(MQDNativeV16SettingsTabHookActive, "MQDNativeV16SettingsTabHookActive");
+def_visible_primitive(MQDNativeV16ViewportReady, "MQDNativeV16ViewportReady");
+def_visible_primitive(MQDNativeV16PressPoint, "MQDNativeV16PressPoint");
+def_visible_primitive(MQDNativeV16ClaimMove, "MQDNativeV16ClaimMove");
+
+// Read only our own viewport's original button-down. The same rounding as
+// MAXScript's mouse and wTransPoint matters at the edge of a hit tolerance.
+Value* MQDNativeV16PressPoint_cf(Value** args, int count)
+{
+    check_arg_count(MQDNativeV16PressPoint, 1, count);
+    const bool shift = args[0] == &true_value;
+    if (!g_press.valid || g_press.ctrlAtPress || g_press.altAtPress ||
+        g_press.shiftAtPress != shift || !OwnsSessionCommand() || !g_hookedViewport ||
+        GetCOREInterface()->GetActiveViewExp().GetHWnd() != g_hookedViewport ||
+        (shift && g_press.crossedThreshold)) return &undefined;
+    return new Point2Value(Point2(
+        float(MAXScript::GetValueUIUnscaled(float(g_press.start.x))),
+        float(MAXScript::GetValueUIUnscaled(float(g_press.start.y)))));
+}
+
+Value* MQDNativeV16ClaimMove_cf(Value**, int count)
+{
+    check_arg_count(MQDNativeV16ClaimMove,0,count);
+    if (!g_press.valid || !g_press.buttonDown || g_press.shiftAtPress ||
+        g_press.ctrlAtPress || g_press.altAtPress || !OwnsSessionCommand() ||
+        g_activeGesture==GestureRoute::Border) return &false_value;
+    g_activeGesture=GestureRoute::Move;
+    return &true_value;
+}
+
+Value* MQDNativeV16ViewportReady_cf(Value**, int count)
+{
+    check_arg_count(MQDNativeV16ViewportReady, 0, count);
+    return EnsureActiveViewport() ? &true_value : &false_value;
+}
 
 Value* MQDNativeV16SessionBegin_cf(Value**, int count)
 {
@@ -1247,17 +1279,7 @@ Value* MQDNativeV15TrackPrimitive_cf(Value** argList, int count)
     if (g_stopScheduled.load()) return &false_value;
     CommandMode* dispatchCommand = GetCOREInterface()->GetCommandMode();
     const auto dispatchGeneration = g_sessionGeneration;
-    const long long callbackCount = ++g_trackCallbackCount;
-    if (callbackCount == 1)
-    {
-        WriteCallbackLog(callbackCount, count);
-        AppendCallbackLog("dispatcher.ready=true\r\n");
-        std::wstring hookLine = L"inputHook.ready=" + std::wstring(g_hookedViewport != nullptr ? L"true" : L"false");
-        hookLine += L" dpi=" + std::to_wstring(g_viewportDpi);
-        hookLine += L" logicalThreshold=" + std::to_wstring(kLogicalDragThreshold);
-        hookLine += L" physicalThreshold=(" + std::to_wstring(g_dragThresholdX) + L"," + std::to_wstring(g_dragThresholdY) + L")\r\n";
-        AppendCallbackLog(hookLine);
-    }
+    ++g_trackCallbackCount;
 
     if (count < 4)
     {
@@ -1270,10 +1292,10 @@ Value* MQDNativeV15TrackPrimitive_cf(Value** argList, int count)
     GestureRoute route = GestureRoute::Build;
     bool clearGestureAfterDispatch = false;
     bool exiting = false;
-    bool pendingMove = false;
 
     if (event == n_freeMove)
     {
+        EnsureActiveViewport();
         route = shiftDown ? GestureRoute::Border : GestureRoute::Move;
     }
     else if (event == n_mouseMove)
@@ -1284,15 +1306,22 @@ Value* MQDNativeV15TrackPrimitive_cf(Value** argList, int count)
             !g_press.shiftAtPress &&
             !g_press.ctrlAtPress &&
             !g_press.altAtPress;
-        if (immediateComponentMove)
+        if (immediateComponentMove || g_activeGesture==GestureRoute::Move)
         {
             g_activeGesture = GestureRoute::Move;
             route = GestureRoute::Move;
         }
+        else if (g_press.valid && !g_press.crossedThreshold && !g_press.checkedOrigin &&
+                 !g_press.shiftAtPress && !g_press.ctrlAtPress && !g_press.altAtPress)
+        {
+            // A quick click-drag may arrive without a freeMove hint. Probe
+            // the press once. A miss stays a click until the usual threshold.
+            g_press.checkedOrigin=true;
+            route=GestureRoute::Move;
+        }
         else if (g_press.valid && !g_press.crossedThreshold)
         {
             route = GestureRoute::Build;
-            pendingMove = true;
         }
         else
         {
@@ -1321,18 +1350,27 @@ Value* MQDNativeV15TrackPrimitive_cf(Value** argList, int count)
     {
         routedArgs[1] = &true_value;
     }
+    else if (event==n_mousePoint && route==GestureRoute::Build && g_press.valid &&
+             g_press.shiftAtPress && !g_press.ctrlAtPress && !g_press.altAtPress &&
+             !g_press.crossedThreshold)
+    {
+        // Shift may go up just before the mouse. Only a pure Shift click
+        // inherits the original chord. Relax releases are consumed by Core.
+        routedArgs[1]=&true_value;
+    }
     else if (route == GestureRoute::Move && g_activeGesture == GestureRoute::Move)
     {
         routedArgs[1] = &false_value;
     }
     Value* result = ApplyRoute(route, routedArgs, count);
 
-    if (event != n_freeMove)
+    // The live callback only logs exceptional exits. Geometry results are
+    // recorded by Core at the end of the gesture, not for every mouse delta.
+    if (event == n_mouseAbort)
     {
         std::wstring line = L"event=" + ValueRepresentation(event);
         line += L" route=" + std::wstring(RouteName(route));
         line += shiftDown ? L" shift=true" : L" shift=false";
-        if (pendingMove) line += L" pending=true";
         line += PressDebugText();
         line += L" result=" + ValueRepresentation(result) + L"\r\n";
         AppendCallbackLog(line);
@@ -1457,5 +1495,18 @@ Value* MQDNativeV15ShiftDown_cf(Value**, int count)
 {
     check_arg_count(MQDNativeV15ShiftDown, 0, count);
     return (GetKeyState(VK_SHIFT) & 0x8000) != 0 ? &true_value : &false_value;
+}
+
+// Read the actual button-down or most recent captured client point. Both
+// use the same UI units as Core's hover coordinates and drag threshold.
+Value* MQDNativeRelaxPointer_cf(Value** args, int count)
+{
+    check_arg_count(MQDNativeRelaxPointer, 1, count);
+    if (!g_press.valid || !g_press.shiftAtPress || !g_hookedViewport ||
+        GetCOREInterface()->GetActiveViewExp().GetHWnd() != g_hookedViewport)
+        return &undefined;
+    const POINT p = args[0]->to_bool() ? g_press.start : g_press.current;
+    const float scale = 96.0f / static_cast<float>(g_viewportDpi);
+    return new Point2Value(Point2(p.x * scale, p.y * scale));
 }
 

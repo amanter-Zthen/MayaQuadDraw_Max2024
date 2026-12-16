@@ -2,7 +2,7 @@
     Maya Quad Draw - Round 16 candidate preview with native Painter handoff.
 
     Native Step Build rules plus MQD's read-only preview/occlusion adapter:
-    - Select one nearest-four set from facing boundary faces and loose points.
+    - Prefer a unique enclosed rim, then the nearest four Step Build sources.
     - Validate boundary eligibility after selection. Invalid means no preview.
     - Shift candidates use Max Step Build's facing boundary-face domain plus
       loose points. Basic picking and obstacle geometry remain independent.
@@ -52,6 +52,8 @@ struct MayaQuadDrawR3State
     candidateViewTM = undefined,
     candidateViewSize = undefined,
     candidateTime = undefined,
+    candidateViewId = 0,
+    candidateIsHole = false,
     quadSourceIds = #(),
     quadSourceScreen = #(),
     visibleIds = #(),
@@ -65,6 +67,7 @@ struct MayaQuadDrawR3State
     blockedWorld = #(),
     previewStatus = "Shift is up",
     lastPreviewKey = "",
+    tracePreview = false,
     candidateRadiusFactor = 0.20,
     candidatePoolLimit = 10,
     candidateOutlineTolerance = 42.0,
@@ -117,14 +120,10 @@ struct MayaQuadDrawR3State
 
     fn recordPreviewIfChanged =
     (
+        if not tracePreview do return true
         local key = if candidateValid then ("candidate=" + (candidateKind as string) + ":" + candidateIdText()) else ("clear=" + previewStatus)
-        key += " blocked=" + idArrayText blockedIds
-        if key != lastPreviewKey do
-        (
-            lastPreviewKey = key
-            appendLog key
-            format "MQD R16: %\n" key
-        )
+        key += " blockedCount=" + (blockedIds.count as string)
+        if key != lastPreviewKey do (lastPreviewKey = key; appendLog key)
         true
     ),
 
@@ -140,6 +139,8 @@ struct MayaQuadDrawR3State
         candidateViewTM = undefined
         candidateViewSize = undefined
         candidateTime = undefined
+        candidateViewId = 0
+        candidateIsHole = false
         previewStatus = reasonValue
         recordPreviewIfChanged()
         true
@@ -169,13 +170,15 @@ struct MayaQuadDrawR3State
         result
     ),
 
-    fn rememberCandidate =
+    fn rememberCandidate hole:false =
     (
         candidateOwner = MayaQuadDrawR1.ownerNode
         candidateTarget = MayaQuadDrawR1.targetNode
         candidateViewTM = copy (viewport.getTM())
         candidateViewSize = getViewSize()
         candidateTime = currentTime
+        candidateViewId = viewport.activeViewport
+        candidateIsHole = hole
         true
     ),
 
@@ -292,16 +295,6 @@ struct MayaQuadDrawR3State
         )
     ),
 
-    fn segmentsProperlyIntersect2D a b c d epsilonValue =
-    (
-        local abC = cross2D a b c
-        local abD = cross2D a b d
-        local cdA = cross2D c d a
-        local cdB = cross2D c d b
-        (((abC > epsilonValue and abD < -epsilonValue) or (abC < -epsilonValue and abD > epsilonValue)) and
-         ((cdA > epsilonValue and cdB < -epsilonValue) or (cdA < -epsilonValue and cdB > epsilonValue)))
-    ),
-
     fn coherentQuad3D points =
     (
         if points.count != 4 then false
@@ -347,74 +340,37 @@ struct MayaQuadDrawR3State
 
     fn refreshVisibleCaches =
     (
-        visibleIds = #()
-        visibleWorld = #()
-        visibleScreen = #()
-        eligibleIds = #()
-        eligibleWorld = #()
-        eligibleScreen = #()
-        eligibleKinds = #()
-        quadSourceIds = #()
-        quadSourceScreen = #()
-        blockedIds = #()
-        blockedWorld = #()
-
         local ownerNode = MayaQuadDrawR1.ownerNode
-        if not isValidNode ownerNode then false
-        else
+        local targetNode = MayaQuadDrawR1.targetNode
+        local makeData = try (globalVars.get #MQDNativeV16PreviewData) catch (undefined)
+        local data = if isValidNode ownerNode and isValidNode targetNode then
+            try (makeData ownerNode targetNode MayaQuadDrawR1.offset) catch (undefined)
+            else undefined
+        if data == undefined do
         (
-            gw.setTransform (matrix3 1)
-            local winX = gw.getWinSizeX()
-            local winY = gw.getWinSizeY()
-            local deadVerts = try (polyOp.getDeadVerts ownerNode.baseObject) catch (#{} )
-            local liveIds = for i = 1 to (polyOp.getNumVerts ownerNode.baseObject) where not deadVerts[i] collect i
-            local surfaceIds = MayaQuadDrawR1.surfaceLayerIds liveIds
-            local facingIds = stepBuildCandidateIds ownerNode (surfaceIds as array)
-            local sourceIds = stepBuildCandidateIds ownerNode (surfaceIds as array) sourceOnly:true
-
-            for vertexIndex = 1 to (polyOp.getNumVerts ownerNode.baseObject) where surfaceIds[vertexIndex] do
-            (
-                local worldPoint = getWorldVertex ownerNode vertexIndex
-                if worldPoint != undefined do
-                (
-                    local screenPoint3 = gw.wTransPoint worldPoint
-                    if screenPoint3 != undefined and screenPoint3.x >= 0 and screenPoint3.x < winX and screenPoint3.y >= 0 and screenPoint3.y < winY do
-                    (
-                        local screenPoint = [screenPoint3.x as float,screenPoint3.y as float]
-                        append visibleIds vertexIndex
-                        append visibleWorld worldPoint
-                        append visibleScreen screenPoint
-                        if sourceIds[vertexIndex] do
-                        (
-                            append quadSourceIds vertexIndex
-                            append quadSourceScreen screenPoint
-                        )
-
-                        local kindValue = vertexKind ownerNode vertexIndex
-                        if kindValue == #internalBlocked then
-                        (
-                            append blockedIds vertexIndex
-                            append blockedWorld worldPoint
-                        )
-                        else if facingIds[vertexIndex] then
-                        (
-                            append eligibleIds vertexIndex
-                            append eligibleWorld worldPoint
-                            append eligibleScreen screenPoint
-                            append eligibleKinds kindValue
-                        )
-                    )
-                )
-            )
-            true
+            invalidateCaches "Preview input unavailable"
+            return false
         )
+        visibleIds = data[1]
+        visibleWorld = data[2]
+        visibleScreen = data[3]
+        quadSourceIds = data[4]
+        quadSourceScreen = data[5]
+        blockedIds = data[6]
+        blockedWorld = data[7]
+        eligibleIds = data[8]
+        eligibleWorld = data[9]
+        eligibleScreen = data[10]
+        eligibleKinds = data[11]
+        true
     ),
 
     fn faceAlreadyExists ownerNode candidateBits =
     (
         local found = false
         local deadFaces = try (polyOp.getDeadFaces ownerNode.baseObject) catch (#{} )
-        for faceIndex = 1 to (polyOp.getNumFaces ownerNode.baseObject) while not found do
+        local incident = polyOp.getFacesUsingVert ownerNode.baseObject candidateBits
+        for faceIndex in incident while not found do
         (
             if not deadFaces[faceIndex] do
             (
@@ -427,22 +383,6 @@ struct MayaQuadDrawR3State
         found
     ),
 
-    fn edgeFaceCount ownerNode vertexA vertexB =
-    (
-        local bitsA = #{}
-        local bitsB = #{}
-        bitsA[vertexA] = true
-        bitsB[vertexB] = true
-        local edgesA = try (polyOp.getEdgesUsingVert ownerNode.baseObject bitsA) catch (#{} )
-        local edgesB = try (polyOp.getEdgesUsingVert ownerNode.baseObject bitsB) catch (#{} )
-        local sharedEdges = edgesA*edgesB
-        if sharedEdges.numberSet == 0 then 0
-        else
-        (
-            local usingFaces = try (polyOp.getFacesUsingEdge ownerNode.baseObject sharedEdges) catch (#{} )
-            usingFaces.numberSet
-        )
-    ),
 
     fn candidateReusesFaceTriple ownerNode candidateBits =
     (
@@ -492,12 +432,12 @@ struct MayaQuadDrawR3State
         result
     ),
 
-    fn sideCutsExistingFace ownerNode vertexA vertexB =
+    fn sideCutsExistingFace ownerNode vertexA vertexB knownMissing:false =
     (
         -- A proposed boundary side must not use two non-neighboring vertices
         -- of an existing polygon.  Such a side is that face's internal
         -- diagonal and would lay the new face through/over the old one.
-        if edgeExists ownerNode vertexA vertexB then false
+        if not knownMissing and (edgeExists ownerNode vertexA vertexB) then false
         else
         (
             local bitsA = #{}
@@ -517,34 +457,47 @@ struct MayaQuadDrawR3State
         )
     ),
 
-    fn candidateWindingConsistent ownerNode orderedIds =
+    -- Gather the incident edges once per corner. The same four masks serve
+    -- diagonal, face-use, winding and intersection checks for this query only.
+    fn inspectSides ownerNode ids =
     (
-        local valid = true
-        local sharedDirection = 0
-        local pointCount = orderedIds.count
-        for pointIndex = 1 to pointCount while valid do
+        local n = ids.count
+        local mesh = ownerNode.baseObject
+        local edges = #()
+        local sideExists = #()
+        local borderCount = 0
+        local direction = 0
+        for id in ids do
         (
-            local nextIndex = if pointIndex == pointCount then 1 else pointIndex+1
-            local edgeIndex = edgeIndexBetween ownerNode orderedIds[pointIndex] orderedIds[nextIndex]
-            if edgeIndex > 0 do
+            local bits = #{}
+            bits[id] = true
+            append edges (polyOp.getEdgesUsingVert mesh bits)
+        )
+        if n == 4 and ((edges[1]*edges[3]).numberSet != 0 or (edges[2]*edges[4]).numberSet != 0) do
+            return "Existing diagonal already divides this region"
+        for i = 1 to n do
+        (
+            local j = (mod i n)+1
+            local shared = edges[i]*edges[j]
+            if shared.numberSet > 1 do return "Duplicate side edges"
+            local exists = shared.numberSet == 1
+            append sideExists exists
+            if not exists and (sideCutsExistingFace ownerNode ids[i] ids[j] knownMissing:true) do
+                return "A new side would cut across an existing face"
+            local faces = if exists then (polyOp.getFacesUsingEdge mesh shared) else #{}
+            if n == 3 and faces.numberSet != 1 do return "Triangle is not one closed three-edge boundary hole"
+            if faces.numberSet >= 2 do return "A side is already used by two faces"
+            if faces.numberSet == 1 do
             (
-                local edgeBits = #{}
-                edgeBits[edgeIndex] = true
-                local edgeFaces = try (polyOp.getFacesUsingEdge ownerNode.baseObject edgeBits) catch (#{} )
-                if edgeFaces.numberSet == 1 do
-                (
-                    local faceIndex = 0
-                    for value in edgeFaces while faceIndex == 0 do faceIndex = value
-                    local directionValue = faceDirectedEdgeSign ownerNode faceIndex orderedIds[pointIndex] orderedIds[nextIndex]
-                    if directionValue != 0 do
-                    (
-                        if sharedDirection == 0 then sharedDirection = directionValue
-                        else if directionValue != sharedDirection do valid = false
-                    )
-                )
+                borderCount += 1
+                local faceId = (faces as array)[1]
+                local sign = faceDirectedEdgeSign ownerNode faceId ids[i] ids[j]
+                if sign == 0 or (direction != 0 and direction != sign) do
+                    return "Neighboring boundary winding is inconsistent"
+                direction = sign
             )
         )
-        valid
+        #(borderCount,sideExists)
     ),
 
     fn localCandidateFrame orderedWorld =
@@ -566,12 +519,6 @@ struct MayaQuadDrawR3State
         )
     ),
 
-    fn projectToCandidateFrame worldPoint frameValue =
-    (
-        local deltaValue = worldPoint-frameValue[1]
-        [dot deltaValue frameValue[2],dot deltaValue frameValue[3]]
-    ),
-
     fn candidateAverageEdgeLength orderedWorld =
     (
         local pointCount = orderedWorld.count
@@ -588,81 +535,13 @@ struct MayaQuadDrawR3State
         )
     ),
 
-    fn candidateSwallowsLocalVertex ownerNode orderedIds orderedWorld =
+    fn checkLocalSides ownerNode orderedIds orderedWorld orderedScreen exists =
     (
         local frameValue = localCandidateFrame orderedWorld
-        if frameValue == undefined then true
-        else
-        (
-            local candidateScale = candidateAverageEdgeLength orderedWorld
-            local planeTolerance = amax 0.0001 (candidateScale*0.035)
-            local localPolygon = for worldPoint in orderedWorld collect (projectToCandidateFrame worldPoint frameValue)
-            local candidateBits = #{}
-            for vertexIndex in orderedIds do candidateBits[vertexIndex] = true
-            local found = false
-
-            for visibleIndex = 1 to visibleIds.count while not found where not candidateBits[visibleIds[visibleIndex]] do
-            (
-                local worldPoint = visibleWorld[visibleIndex]
-                if worldPoint != undefined do
-                (
-                    local planeDistance = abs (dot (worldPoint-frameValue[1]) frameValue[4])
-                    if planeDistance <= planeTolerance do
-                    (
-                        local localPoint = projectToCandidateFrame worldPoint frameValue
-                        if pointInPolygon2D localPoint localPolygon do found = true
-                    )
-                )
-            )
-            found
-        )
-    ),
-
-    fn candidateCrossesExistingEdge ownerNode orderedIds orderedWorld =
-    (
-        local frameValue = localCandidateFrame orderedWorld
-        if frameValue == undefined then true
-        else
-        (
-            local candidateScale = candidateAverageEdgeLength orderedWorld
-            local planeTolerance = amax 0.0001 (candidateScale*0.035)
-            local crossTolerance = amax 0.000001 (candidateScale*candidateScale*0.00001)
-            local localCandidate = for worldPoint in orderedWorld collect (projectToCandidateFrame worldPoint frameValue)
-            local deadEdges = try (polyOp.getDeadEdges ownerNode.baseObject) catch (#{} )
-            local found = false
-            local pointCount = orderedIds.count
-
-            for sideIndex = 1 to pointCount while not found do
-            (
-                local nextSideIndex = if sideIndex == pointCount then 1 else sideIndex+1
-                local sideAId = orderedIds[sideIndex]
-                local sideBId = orderedIds[nextSideIndex]
-                if not edgeExists ownerNode sideAId sideBId do
-                (
-                    for edgeIndex = 1 to (polyOp.getNumEdges ownerNode.baseObject) while not found where not deadEdges[edgeIndex] do
-                    (
-                        local edgeVerts = try (polyOp.getEdgeVerts ownerNode.baseObject edgeIndex) catch (#())
-                        if edgeVerts.count == 2 and edgeVerts[1] != sideAId and edgeVerts[2] != sideAId and edgeVerts[1] != sideBId and edgeVerts[2] != sideBId do
-                        (
-                            local edgeWorldA = getWorldVertex ownerNode edgeVerts[1]
-                            local edgeWorldB = getWorldVertex ownerNode edgeVerts[2]
-                            if edgeWorldA != undefined and edgeWorldB != undefined do
-                            (
-                                local planeDistanceA = abs (dot (edgeWorldA-frameValue[1]) frameValue[4])
-                                local planeDistanceB = abs (dot (edgeWorldB-frameValue[1]) frameValue[4])
-                                if planeDistanceA <= planeTolerance and planeDistanceB <= planeTolerance do
-                                (
-                                    local edgeLocalA = projectToCandidateFrame edgeWorldA frameValue
-                                    local edgeLocalB = projectToCandidateFrame edgeWorldB frameValue
-                                    if segmentsProperlyIntersect2D localCandidate[sideIndex] localCandidate[nextSideIndex] edgeLocalA edgeLocalB crossTolerance do found = true
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-            found
-        )
+        if frameValue == undefined do return 1
+        local checkFn = globalVars.get #MQDNativeV16CheckSides
+        local scaleValue = candidateAverageEdgeLength orderedWorld
+        try (checkFn ownerNode orderedIds orderedWorld orderedScreen visibleIds visibleScreen frameValue exists scaleValue) catch (undefined)
     ),
 
     fn orderSourcesByAngle sourceIndices =
@@ -779,69 +658,30 @@ struct MayaQuadDrawR3State
             lastValidationReason = "Quad triangles fold through each other in 3D"
         )
 
-        if valid and isQuad and (edgeExists ownerNode orderedIds[1] orderedIds[3] or edgeExists ownerNode orderedIds[2] orderedIds[4]) do
-        (
-            valid = false
-            lastValidationReason = "Existing diagonal already divides this region"
-        )
-
+        local sides = undefined
         if valid do
         (
-            for pointIndex = 1 to pointCount while valid do
+            sides = try (inspectSides ownerNode orderedIds) catch ("Side topology unavailable")
+            if classOf sides == Array then existingBoundaryEdges = sides[1]
+            else
             (
-                local nextIndex = if pointIndex == pointCount then 1 else pointIndex+1
-                local sideAId = orderedIds[pointIndex]
-                local sideBId = orderedIds[nextIndex]
-                local faceUseCount = edgeFaceCount ownerNode sideAId sideBId
-                if sideCutsExistingFace ownerNode sideAId sideBId then
-                (
-                    valid = false
-                    lastValidationReason = "A new side would cut across an existing face"
-                )
-                else if isTriangle and faceUseCount != 1 then
-                (
-                    valid = false
-                    lastValidationReason = "Triangle is not one closed three-edge boundary hole"
-                )
-                else if faceUseCount >= 2 then
-                (
-                    valid = false
-                    lastValidationReason = "A side is already used by two faces"
-                )
-                else if faceUseCount == 1 do existingBoundaryEdges += 1
+                valid = false
+                lastValidationReason = sides
             )
-        )
-
-        if valid and not (candidateWindingConsistent ownerNode orderedIds) do
-        (
-            valid = false
-            lastValidationReason = "Neighboring boundary winding is inconsistent"
-        )
-
-        if valid and runLocalChecks and candidateSwallowsLocalVertex ownerNode orderedIds orderedWorld do
-        (
-            valid = false
-            lastValidationReason = "Candidate would cover an existing local vertex"
-        )
-
-        if valid and runLocalChecks and candidateCrossesExistingEdge ownerNode orderedIds orderedWorld do
-        (
-            valid = false
-            lastValidationReason = "A new side would cross an existing local edge"
         )
 
         if valid and runLocalChecks do
         (
-            for visibleIndex = 1 to visibleIds.count while valid where candidateBits[visibleIds[visibleIndex]] == false do
+            local rejected = checkLocalSides ownerNode orderedIds orderedWorld orderedScreen sides[2]
+            if rejected != 0 do
             (
-                for pointIndex = 1 to pointCount while valid do
+                valid = false
+                lastValidationReason = case rejected of
                 (
-                    local nextIndex = if pointIndex == pointCount then 1 else pointIndex+1
-                    if segmentDistanceSq2D visibleScreen[visibleIndex] orderedScreen[pointIndex] orderedScreen[nextIndex] < 25.0 do
-                    (
-                        valid = false
-                        lastValidationReason = "A new side passes through an existing vertex"
-                    )
+                    1: "Candidate would cover an existing local vertex"
+                    2: "A new side would cross an existing local edge"
+                    3: "A new side passes through an existing vertex"
+                    default: "Local obstruction check unavailable"
                 )
             )
         )
@@ -944,17 +784,22 @@ struct MayaQuadDrawR3State
         )
     ),
 
-    fn quadCursorMatches ownerNode orderedIds orderedScreen p =
+    -- Picking the rim changes the hover type before the pointer leaves the
+    -- hole. The hit must belong to this exact cycle, even inside the contour.
+    fn hoverOwnsCycle ownerNode orderedIds =
     (
-        local bits = orderedIds as bitArray
-        local hoverMatch = case MayaQuadDrawR1.hoverLevel of
+        case MayaQuadDrawR1.hoverLevel of
         (
-            #vertex: bits[MayaQuadDrawR1.hoverIndex]
+            #vertex: (findItem orderedIds MayaQuadDrawR1.hoverIndex) != 0
             #boundaryEdge: candidateContainsEdge ownerNode orderedIds MayaQuadDrawR1.hoverIndex
             #surfaceBlank: true
             default: false
         )
-        if not hoverMatch then false
+    ),
+
+    fn quadCursorMatches ownerNode orderedIds orderedScreen p =
+    (
+        if not (hoverOwnsCycle ownerNode orderedIds) then false
         else
         (
             local farthest = 400.0
@@ -970,15 +815,22 @@ struct MayaQuadDrawR3State
         )
     ),
 
-    fn triangleHoverMatches orderedScreen p =
+    fn triangleHoverMatches ownerNode orderedIds orderedScreen p =
     (
-        MayaQuadDrawR1.hoverLevel == #surfaceBlank and pointInPolygon2D p orderedScreen
+        pointInPolygon2D p orderedScreen and hoverOwnsCycle ownerNode orderedIds
     ),
 
-    fn validateCandidateForCommit ownerNode orderedIds p =
+    fn enclosedQuad ownerNode p =
+    (
+        if eligibleIds.count < 4 do return undefined
+        local hole = globalVars.get #MQDNativeV16QuadHole
+        try (hole ownerNode eligibleIds eligibleScreen p) catch (false)
+    ),
+
+    fn validateCandidateForCommit ownerNode orderedIds p strictNativeNext:false sameEventInput:false =
     (
         if not candidateValid or candidateOwner != ownerNode or candidateTarget != MayaQuadDrawR1.targetNode or
-            candidateTime != currentTime or not (sameViewTransform candidateViewTM) or candidateViewSize != getViewSize() or
+            candidateTime != currentTime or candidateViewId != viewport.activeViewport or not (sameViewTransform candidateViewTM) or candidateViewSize != getViewSize() or
             (orderedIds as string) != (candidateVerts as string) do
         (
             lastValidationReason = "Displayed preview expired: owner, target, view, time or cycle changed"
@@ -992,23 +844,25 @@ struct MayaQuadDrawR3State
                 return #(false,0,undefined)
             )
         )
-        -- Rebuild only the read-only input/obstacle caches, not the displayed
-        -- candidate. A new nearest-four set invalidates this click.
-        refreshVisibleCaches()
-        if candidateKind == #quad and ((nearestQuadIds p) as bitArray) != (orderedIds as bitArray) do
+        -- Reuse only the visibility samples of an immediately preceding build
+        -- in this press. Standalone validation always samples the current view.
+        if not (strictNativeNext and sameEventInput) do
+            if not refreshVisibleCaches() do return #(false,0,undefined)
+        if candidateKind == #quad do
         (
-            lastValidationReason = "Displayed preview expired: nearest four changed"
-            return #(false,0,undefined)
+            local currentIds = if candidateIsHole then (enclosedQuad ownerNode p) else (nearestQuadIds p)
+            if classOf currentIds != Array or (currentIds as bitArray) != (orderedIds as bitArray) do
+            (
+                lastValidationReason = "Displayed preview expired: hole or nearest four changed"
+                return #(false,0,undefined)
+            )
         )
         local geometryResult = validateCandidateIds ownerNode orderedIds
         if not geometryResult[1] then geometryResult
-        else if not (candidatePassesVisibleSurface ownerNode orderedIds p) then
-        (
-            lastValidationReason = "Candidate is outside the visible layer or native Step Build boundary domain"
-            #(false,geometryResult[2])
-        )
         else
         (
+            -- The freshly rebuilt eligible set already intersects exact layer
+            -- visibility and the native boundary mask. Check every ID below.
             local currentSources = for id in orderedIds collect (findItem eligibleIds id)
             if (findItem currentSources 0) != 0 do
             (
@@ -1017,12 +871,17 @@ struct MayaQuadDrawR3State
             )
             local currentScreen = for i in currentSources collect eligibleScreen[i]
             local cursorMatches = if candidateKind == #quad then (quadCursorMatches ownerNode orderedIds currentScreen p) else
-                (triangleHoverMatches currentScreen p)
+                (triangleHoverMatches ownerNode orderedIds currentScreen p)
+            if candidateKind == #quad and geometryResult[2] == 4 and not (pointInPolygon2D p currentScreen) do cursorMatches = false
             if not cursorMatches do
             (
                 lastValidationReason = "Displayed preview expired: cursor no longer belongs to this face region"
                 return #(false,geometryResult[2],undefined)
             )
+            -- Direct commit calls the strict native entry synchronously. That
+            -- entry dry-runs exactly these IDs, refuses a changed winding, and
+            -- validates the created face. Standalone validation still previews.
+            if strictNativeNext do return #(true,geometryResult[2],orderedIds)
             local prepared = prepareCandidateCycle ownerNode orderedIds
             local sameCycle = prepared != undefined and (prepared as string) == (orderedIds as string)
             if not sameCycle do lastValidationReason = "Displayed preview expired: final winding changed"
@@ -1032,6 +891,7 @@ struct MayaQuadDrawR3State
 
     fn buildClosedTriangleHoleCandidate p =
     (
+        -- A recognized rim still requires a cursor strictly inside the hole.
         local ownerNode = MayaQuadDrawR1.ownerNode
         if not isValidNode ownerNode or eligibleIds.count < 3 then false
         else
@@ -1039,68 +899,31 @@ struct MayaQuadDrawR3State
             gw.setTransform (matrix3 1)
             local winX = gw.getWinSizeX()
             local candidateRadius = amax 120.0 (amin 640.0 ((winX as float)*candidateRadiusFactor))
-            local radiusSq = candidateRadius*candidateRadius
-            local poolSources = #()
-            local poolDistances = #()
-
-            for sourceIndex = 1 to eligibleIds.count do
-            (
-                local d2 = distanceSq2D p eligibleScreen[sourceIndex]
-                if d2 <= radiusSq do
-                (
-                    append poolSources sourceIndex
-                    append poolDistances d2
-                )
-            )
-
-            for sortIndex = 1 to poolSources.count do
-            (
-                local bestIndex = sortIndex
-                for compareIndex = sortIndex+1 to poolSources.count do
-                    if poolDistances[compareIndex] < poolDistances[bestIndex] do bestIndex = compareIndex
-                if bestIndex != sortIndex do
-                (
-                    local tempSource = poolSources[sortIndex]
-                    local tempDistance = poolDistances[sortIndex]
-                    poolSources[sortIndex] = poolSources[bestIndex]
-                    poolDistances[sortIndex] = poolDistances[bestIndex]
-                    poolSources[bestIndex] = tempSource
-                    poolDistances[bestIndex] = tempDistance
-                )
-            )
-
-            if poolSources.count > candidatePoolLimit do
-            (
-                poolSources.count = candidatePoolLimit
-                poolDistances.count = candidatePoolLimit
-            )
-
+            local triplesFn = globalVars.get #MQDNativeV16HoleTriples
+            local triples = try (triplesFn ownerNode eligibleIds eligibleScreen p candidateRadius candidatePoolLimit) catch (undefined)
+            if triples == undefined or triples.count == 0 do return false
             local bestOrdered = #()
             local bestScore = 1.0e30
-            local poolCount = poolSources.count
-            if poolCount >= 3 do
+            for triple in triples do
             (
-                for a = 1 to poolCount-2 do
-                for b = a+1 to poolCount-1 do
-                for c = b+1 to poolCount do
+                local orderedSources = orderSourcesByAngle triple
+                local orderedIds = for sourceIndex in orderedSources collect eligibleIds[sourceIndex]
+                local orderedWorld = for sourceIndex in orderedSources collect eligibleWorld[sourceIndex]
+                local orderedScreen = for sourceIndex in orderedSources collect eligibleScreen[sourceIndex]
+                local passResult = if triangleHoverMatches ownerNode orderedIds orderedScreen p then
+                    validateCandidateGeometry ownerNode orderedIds orderedWorld orderedScreen runLocalChecks:true
+                    else #(false,0)
+                if passResult[1] and passResult[2] == 3 and candidatePassesVisibleSurface ownerNode orderedIds p do
                 (
-                    local orderedSources = orderSourcesByAngle #(poolSources[a],poolSources[b],poolSources[c])
-                    local orderedIds = for sourceIndex in orderedSources collect eligibleIds[sourceIndex]
-                    local orderedWorld = for sourceIndex in orderedSources collect eligibleWorld[sourceIndex]
-                    local orderedScreen = for sourceIndex in orderedSources collect eligibleScreen[sourceIndex]
-                    local passResult = validateCandidateGeometry ownerNode orderedIds orderedWorld orderedScreen runLocalChecks:true
-                    if passResult[1] and passResult[2] == 3 and triangleHoverMatches orderedScreen p and candidatePassesVisibleSurface ownerNode orderedIds p do
+                    local center = (orderedScreen[1]+orderedScreen[2]+orderedScreen[3])/3.0
+                    local score = distanceSq2D p center
+                    if score < bestScore do
                     (
-                        local center = (orderedScreen[1]+orderedScreen[2]+orderedScreen[3])/3.0
-                        local score = distanceSq2D p center
-                        if score < bestScore do
+                        local preparedSources = prepareCandidateSources ownerNode orderedSources
+                        if preparedSources.count == 3 do
                         (
-                            local preparedSources = prepareCandidateSources ownerNode orderedSources
-                            if preparedSources.count == 3 do
-                            (
-                                bestScore = score
-                                bestOrdered = preparedSources
-                            )
+                            bestScore = score
+                            bestOrdered = preparedSources
                         )
                     )
                 )
@@ -1122,15 +945,18 @@ struct MayaQuadDrawR3State
         )
     ),
 
-    fn buildQuadCandidate p =
+    fn buildQuadCandidate p immediate:false =
     (
         local ownerNode = MayaQuadDrawR1.ownerNode
         if not isValidNode ownerNode do (clearCandidate "Work mesh is invalid"; return false)
-        local nearestIds = nearestQuadIds p
+        local closedIds = enclosedQuad ownerNode p
+        if closedIds == false do (clearCandidate "Ambiguous hole"; return false)
+        local useHole = classOf closedIds == Array
+        local nearestIds = if useHole then closedIds else nearestQuadIds p
         if nearestIds.count != 4 do (clearCandidate "Fewer than four local Step Build source points"; return false)
 
-        -- Select ONCE from the native facing source domain. An internal point
-        -- in that set invalidates it; a fifth point cannot silently replace it.
+        -- One closed rim owns its interior. Otherwise use the original
+        -- nearest-four set once. Never substitute another cycle on failure.
         if not (candidatePassesVisibleSurface ownerNode nearestIds p) do
         (
             clearCandidate "Nearest four fail Step Build boundary/layer eligibility"
@@ -1138,68 +964,78 @@ struct MayaQuadDrawR3State
         )
         local sources = for id in nearestIds collect (findItem eligibleIds id)
         if (findItem sources 0) != 0 do (clearCandidate "Nearest four not available"; return false)
-        local orderedSources = orderSourcesByAngle sources
+        -- The native rim query already provides the actual directed cycle.
+        local orderedSources = if useHole then sources else (orderSourcesByAngle sources)
         local orderedIds = for i in orderedSources collect eligibleIds[i]
         local orderedWorld = for i in orderedSources collect eligibleWorld[i]
         local orderedScreen = for i in orderedSources collect eligibleScreen[i]
         local fullPass = validateCandidateGeometry ownerNode orderedIds orderedWorld orderedScreen runLocalChecks:true
         if not fullPass[1] do (clearCandidate ("Nearest four rejected: " + lastValidationReason); return false)
+        -- Four one-sided edges must enclose the pointer. Never fall back
+        -- to an outline hit on the far side of a closed rim.
+        if not useHole and fullPass[2] == 4 and not (pointInPolygon2D p orderedScreen) do
+            (clearCandidate "Outside closed rim"; return false)
         if not (quadCursorMatches ownerNode orderedIds orderedScreen p) do
         (
             clearCandidate "Nearest four do not own this cursor region"
             return false
         )
-        local prepared = prepareCandidateSources ownerNode orderedSources
+        -- A cold rim click goes directly to the strict native dry-run.
+        -- Painted frames and unordered loose points must be prepared here.
+        local prepared = if useHole and immediate then orderedSources else (prepareCandidateSources ownerNode orderedSources)
         if prepared.count != 4 do (clearCandidate lastValidationReason; return false)
         candidateVerts = for i in prepared collect eligibleIds[i]
         candidateWorld = for i in prepared collect eligibleWorld[i]
         candidateScreen = for i in prepared collect eligibleScreen[i]
         candidateKind = #quad
         candidateValid = true
-        rememberCandidate()
-        previewStatus = "Native Step Build nearest-four preview"
+        rememberCandidate hole:useHole
+        previewStatus = if useHole then "Closed four-edge hole" else "Native Step Build nearest-four preview"
         recordPreviewIfChanged()
         true
     ),
 
-    fn buildCandidate p =
+    fn buildCandidate p immediate:false =
     (
-        if buildClosedTriangleHoleCandidate p then true else buildQuadCandidate p
+        if buildClosedTriangleHoleCandidate p then true else buildQuadCandidate p immediate:immediate
     ),
 
     fn updatePreview p shiftValue =
     (
-        if not active then false
-        else
+        if not active do return false
+        if not shiftValue do
         (
-            shiftHeld = shiftValue
-            if not shiftValue then
+            if shiftHeld or candidateValid or visibleIds.count>0 do
             (
-                visibleIds = #()
-                eligibleIds = #()
-                quadSourceIds = #()
-                quadSourceScreen = #()
-                blockedIds = #()
-                blockedWorld = #()
-                clearCandidate "Shift is up"
+                shiftHeld = false
+                invalidateCaches "Shift is up"
+                setNeedsRedraw()
             )
-            else
-            (
-                refreshVisibleCaches()
-                case MayaQuadDrawR1.hoverLevel of
-                (
-                    #surfaceBlank: buildCandidate p
-                    #boundaryEdge: buildCandidate p
-                    #interiorEdge: clearCandidate "Two-sided interior edge cannot extend"
-                    #vertex: buildCandidate p
-                    #face: clearCandidate "Existing face owns the cursor"
-                    #outsideSurface: clearCandidate "Cursor is outside the picked surface"
-                    default: clearCandidate "No valid preview target"
-                )
-            )
-            redrawViews()
-            true
+            return true
         )
+        local levelValue = MayaQuadDrawR1.hoverLevel
+        if levelValue == #none or levelValue == #outsideSurface do
+        (
+            shiftHeld = false
+            invalidateCaches "Cursor is outside the picked surface"
+            setNeedsRedraw()
+            return true
+        )
+        shiftHeld = true
+        if refreshVisibleCaches() do
+        (
+            case levelValue of
+            (
+                #surfaceBlank: buildCandidate p
+                #boundaryEdge: buildCandidate p
+                #vertex: buildCandidate p
+                #interiorEdge: clearCandidate "Two-sided interior edge cannot extend"
+                #face: clearCandidate "Existing face owns the cursor"
+                default: clearCandidate "No valid preview target"
+            )
+        )
+        setNeedsRedraw()
+        true
     ),
 
     fn drawGhostPreview =
@@ -1207,8 +1043,8 @@ struct MayaQuadDrawR3State
         if active and shiftHeld do
         (
             gw.setTransform (matrix3 1)
-            for worldPoint in eligibleWorld do gw.marker worldPoint #circle color:(color 70 220 135)
-            for worldPoint in blockedWorld do gw.marker worldPoint #bigBox color:(color 255 70 90)
+            local drawPoints = globalVars.get #MQDNativeV16DrawPreviewPoints
+            drawPoints eligibleWorld blockedWorld
         )
 
         if active and candidateValid and (candidateWorld.count == 3 or candidateWorld.count == 4) do
@@ -1238,12 +1074,11 @@ struct MayaQuadDrawR3State
         blockedWorld = #()
         previewStatus = "Shift is up"
         lastPreviewKey = ""
-        if not doesFileExist logPath do initializeLog()
+        if tracePreview and not doesFileExist logPath do initializeLog()
         try (unregisterRedrawViewsCallback MayaQuadDrawR3_DrawCallback) catch()
         registerRedrawViewsCallback MayaQuadDrawR3_DrawCallback
         recordPreviewIfChanged()
-        if refresh do completeRedraw()
-        format "MQD R16 triangle-hole and quad preview started. Geometry commands are disabled.\n"
+        if refresh do setNeedsRedraw()
         true
     ),
 
@@ -1260,9 +1095,8 @@ struct MayaQuadDrawR3State
         blockedIds = #()
         blockedWorld = #()
         try (unregisterRedrawViewsCallback MayaQuadDrawR3_DrawCallback) catch()
-        appendLog "stopped=true"
-        if refresh do completeRedraw()
-        format "MQD R16 preview stopped. Geometry was not modified.\n"
+        if tracePreview do appendLog "stopped=true"
+        if refresh do setNeedsRedraw()
         true
     )
 )

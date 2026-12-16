@@ -10,15 +10,15 @@ MQD多边形绘制把常用的多边形绘制动作集中到 3ds Max 2024 的一
 
 ## 三者的取舍
 
-| 方面 | Maya Quad Draw | Max 原生 PolyDraw | MQD v1.1.0 的选择 |
+| 方面 | Maya Quad Draw | Max 原生 PolyDraw | MQD v1.2.0 的选择 |
 |---|---|---|---|
 | 绘制流程 | 一体化手动重拓扑工具，可预览和继续调整 [1][2] | Step Build、Extend、Optimize 等各有操作与组合键 [3] | 将常用操作合并，按鼠标位置和组合键切换动作，减少显式选工具 |
-| 四边面 | Shift 预览后提交 [1] | Step Build 提供最近四点建面及显式选点方式 [3] | 采用最近四点的规则，加上持续候选预览和提交前复核 |
+| 四边面 | Shift 预览后提交 [1] | Step Build 提供最近四点建面及显式选点方式 [3] | 先识别明确的封闭洞口，散点采用最近四点。预览后提交时复核点序 |
 | 表面距离 | Live Constraint Options 中有 Surface Offset [2] | PolyDraw 有数值 Offset [3] | 沿用 Max 的 PDOffset；这是一项保留下来的原生能力，不是独有发明 |
 | 三角洞 | 支持填补三角形空洞 [1] | 原生建面工具也有显式选点等路径 [3] | 在同一 Shift 补面流程中识别已有三边闭合的洞 |
 | 宿主与后续编辑 | 在 Maya 工作流中继续编辑 | 在 Max 原生工作流中继续编辑 | 在 Max 的 Editable Poly 上工作，无需为了使用这种绘制方式切换到 Maya |
 
-来源：[1] [Maya 创建多边形](https://help.autodesk.com/cloudhelp/2026/ENU/Maya-Modeling/files/GUID-5308DF0F-8E0F-4851-A203-491A597001AC.htm)；[2] [Maya Quad Draw 工具选项](https://help.autodesk.com/cloudhelp/2025/ENU/Maya-Modeling/files/GUID-35D650EE-C840-4E4B-8E5C-DC5FFE4DA53A.htm)；[3] [Max PolyDraw：添加几何与优化工具](https://help.autodesk.com/cloudhelp/2020/ENU/3DSMax-Modeling/files/GUID-3861007B-2549-4770-8E6F-AACC65DF50AE.htm)。官方页面说明各自工具行为；MQD 当前实现以本仓库 v1.1.0 代码为准。
+来源：[1] [Maya 创建多边形](https://help.autodesk.com/cloudhelp/2026/ENU/Maya-Modeling/files/GUID-5308DF0F-8E0F-4851-A203-491A597001AC.htm)；[2] [Maya Quad Draw 工具选项](https://help.autodesk.com/cloudhelp/2025/ENU/Maya-Modeling/files/GUID-35D650EE-C840-4E4B-8E5C-DC5FFE4DA53A.htm)；[3] [Max PolyDraw：添加几何与优化工具](https://help.autodesk.com/cloudhelp/2020/ENU/3DSMax-Modeling/files/GUID-3861007B-2549-4770-8E6F-AACC65DF50AE.htm)。官方页面说明各自工具行为；MQD 当前实现以本仓库 v1.2.0 代码为准。
 
 ## 真正增加的便利
 
@@ -33,7 +33,7 @@ MQD多边形绘制把常用的多边形绘制动作集中到 3ds Max 2024 的一
 ## 使用边界
 
 - MQD 的快捷键并非 Maya 的完整复制，具体以[基本操作](../README.md#基本操作)为准。
-- 松弛功能可用，但连续笔划与手感并未宣称达到或超过 Maya；需要时可以退出使用熟悉的原生松弛工具。
+- Shift 连续松弛按路径采样，范围可在面板中设置。实际效果与拓扑密度和参考表面有关。
 - 三角补面限定为已有三边闭合的洞；MQD 不覆盖 Max 原生工具的所有显式选点建面方式。
 - 当前支持 Max 2024 x64，工作网格和参考表面为不同对象。复杂薄层、反向法线和密集几何仍应在模型副本上验证，具体回归范围见[测试说明](TESTING.md)。
 
@@ -44,6 +44,7 @@ MQD多边形绘制把常用的多边形绘制动作集中到 3ds Max 2024 的一
 | 原生 Offset 与参考表面查询 | [Recognizer](../payload/MayaQuadDraw_Max2024/runtime/MayaQuadDraw_Recognizer.ms)：`syncSharedState`、`surfaceHitAt` |
 | 四点候选、闭合三角洞与提交复核 | [CandidatePreview](../payload/MayaQuadDraw_Max2024/runtime/MayaQuadDraw_CandidatePreview.ms)：`buildQuadCandidate`、`buildClosedTriangleHoleCandidate`、`validateCandidateForCommit` |
 | 补面入口与操作分流 | [Core](../payload/MayaQuadDraw_Max2024/runtime/MayaQuadDraw_Core.ms)：`directFaceCommit` 及原生操作桥接 |
+| 连续松弛 | [V21 笔划与贴面](../source/native/MayaQuadDrawInternalRelaxV21) |
 | 原生规则及回归用例 | [V16 源码](../source/native/MayaQuadDrawNativeBridgeV16)、[测试目录](../tests)、[测试范围](TESTING.md) |
 
 ## English summary
@@ -52,6 +53,6 @@ MQD's practical advantage is **workflow integration inside Max**, not a claim th
 
 Maya already offers an integrated Quad Draw workflow, Shift face previews, triangular-hole filling and Surface Offset. Max already provides Step Build, Extend and numeric surface offset. MQD adapts those workflow ideas to Max and adds its own candidate feedback and preview-to-commit checks. See official references [1]–[3] above.
 
-For a Max-based artist, the benefit is staying in the existing scene with fewer explicit tool changes. Offset is read from `PolyToolsUI.PDOffset`; it is not an MQD-exclusive feature or a persistent thickness modifier. The current candidate rule selects one nearest-four set and rejects it if invalid, rather than looking for a more distant substitute. Some locations therefore produce no preview and need repositioning or another modeling approach.
+For a Max-based artist, the benefit is staying in the existing scene with fewer explicit tool changes. Offset is read from `PolyToolsUI.PDOffset`; it is not an MQD-exclusive feature or a persistent thickness modifier. An unambiguous enclosed hole uses its boundary. Loose points use the nearest four, with no substitution after rejection. Some locations therefore produce no preview and need repositioning or another modeling approach.
 
-MQD is not a full Maya Quad Draw clone or a replacement for every native Max modeling tool. Its triangle-fill operation requires a closed three-edge hole, its Relax feel remains a limitation, and supported host compatibility is Max 2024 x64. The screenshots in both READMEs illustrate the workflow; they do not establish a performance advantage or universal geometry safety.
+MQD is not a full Maya Quad Draw clone or a replacement for every native Max modeling tool. Its triangle-fill operation requires a closed three-edge hole, its Relax brush samples the stroke path, and supported host compatibility is Max 2024 x64. The screenshots in both READMEs illustrate the workflow; they do not establish a performance advantage or universal geometry safety.

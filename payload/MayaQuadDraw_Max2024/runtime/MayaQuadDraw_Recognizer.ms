@@ -45,7 +45,7 @@ struct MayaQuadDrawR1State
     shiftDown = false,
 
     lastTick = 0,
-    hoverIntervalMs = 24,
+    traceHover = false,
     lastStateKey = "",
     statusText = "Not started",
     logPath = MayaQuadDrawRootPath + "logs\\MayaQuadDraw_Recognizer.log",
@@ -102,14 +102,9 @@ struct MayaQuadDrawR1State
 
     fn recordStateIfChanged =
     (
+        if not traceHover do return true
         local key = (hoverLevel as string) + ":" + (hoverIndex as string) + ":shift=" + (shiftDown as string)
-        if key != lastStateKey do
-        (
-            lastStateKey = key
-            local line = "state=" + (stateName hoverLevel) + " index=" + (hoverIndex as string) + " shift=" + (shiftDown as string)
-            appendLog line
-            format "MQD R1: %\n" line
-        )
+        if key != lastStateKey do (lastStateKey = key; appendLog key)
         true
     ),
 
@@ -130,7 +125,7 @@ struct MayaQuadDrawR1State
         hoverLevel = levelValue
         hoverIndex = indexValue
         hoverWorld = worldPoint
-        hoverWorldPoints = deepCopy worldPoints
+        hoverWorldPoints = worldPoints
         shiftDown = shiftValue
         statusText = (stateName levelValue) + (if indexValue > 0 then (" " + indexValue as string) else "")
         recordStateIfChanged()
@@ -223,228 +218,45 @@ struct MayaQuadDrawR1State
         )
     ),
 
-    fn distanceSq2D a b =
-    (
-        local dx = a.x - b.x
-        local dy = a.y - b.y
-        dx*dx + dy*dy
-    ),
-
-    fn segmentDistanceSq2D p a b =
-    (
-        local abx = b.x - a.x
-        local aby = b.y - a.y
-        local lengthSq = abx*abx + aby*aby
-        if lengthSq < 0.000001 then distanceSq2D p a
-        else
-        (
-            local t = ((p.x-a.x)*abx + (p.y-a.y)*aby) / lengthSq
-            if t < 0.0 then t = 0.0
-            if t > 1.0 then t = 1.0
-            local q = [a.x + abx*t, a.y + aby*t]
-            distanceSq2D p q
-        )
-    ),
-
-    fn pointInPolygon2D p points =
-    (
-        if points.count < 3 then false
-        else
-        (
-            local inside = false
-            local j = points.count
-            for i = 1 to points.count do
-            (
-                local pi = points[i]
-                local pj = points[j]
-                if ((pi.y > p.y) != (pj.y > p.y)) do
-                (
-                    local denom = pj.y - pi.y
-                    if abs denom < 0.000001 then denom = 0.000001
-                    local crossingX = (pj.x-pi.x) * (p.y-pi.y) / denom + pi.x
-                    if p.x < crossingX do inside = not inside
-                )
-                j = i
-            )
-            inside
-        )
-    ),
-
-    fn classifyEdge edgeIndex =
-    (
-        local edgeSet = #{}
-        edgeSet[edgeIndex] = true
-        local usingFaces = try (polyOp.getFacesUsingEdge ownerNode.baseObject edgeSet) catch (#{} )
-        if usingFaces.numberSet == 1 then #boundaryEdge
-        else if usingFaces.numberSet >= 2 then #interiorEdge
-        else #boundaryEdge
-    ),
-
+    -- The native query uses Max's rounded viewport coordinates. No timed
+    -- hover throttle: the component ID and pointer always belong to one sample.
     fn updateHover p shiftValue ctrlDown altDown middleDown force:false =
     (
-        if not active then false
-        else if middleDown or altDown then true
+        if not active do return false
+        if middleDown or altDown do return true
+        lastTick = timeStamp()
+        hoverViewPoint = p
+        syncSharedState()
+        if not (isSupportedNode ownerNode) or not (isValidNode targetNode) do
+        (
+            resetHover #none shiftValue
+            setNeedsRedraw()
+            return false
+        )
+        local pick = try (globalVars.get #MQDNativeV16Pick) catch (undefined)
+        local threshold = if distanceType == 1 then amax 6.0 (amin 14.0 weldDistance) else 10.0
+        local hit = try (pick ownerNode targetNode p.x p.y threshold offset 0) catch (undefined)
+        if hit == undefined do
+        (
+            resetHover #none shiftValue
+            setNeedsRedraw()
+            return false
+        )
+        if hit[1] > 0 then
+        (
+            local levelValue = #(#vertex,#boundaryEdge,#interiorEdge,#face)[hit[1]]
+            local center = [0,0,0]
+            for pointValue in hit[3] do center += pointValue
+            setHover levelValue hit[2] (center/hit[3].count) hit[3] shiftValue
+        )
         else
         (
-            local nowTick = timeStamp()
-            local elapsed = nowTick - lastTick
-            if not force and elapsed >= 0 and elapsed < hoverIntervalMs then true
-            else
-            (
-                lastTick = nowTick
-                hoverViewPoint = p
-                syncSharedState()
-
-                if not isSupportedNode ownerNode then
-                (
-                    resetHover #none shiftValue
-                    statusText = "Work object is no longer valid"
-                    redrawViews()
-                    false
-                )
-                else
-                (
-                    local vertexCount = polyOp.getNumVerts ownerNode.baseObject
-                    local worldCache = for i = 1 to vertexCount collect undefined
-                    local screenCache = for i = 1 to vertexCount collect undefined
-                    local deadVerts = try (polyOp.getDeadVerts ownerNode.baseObject) catch (#{} )
-                    local liveIds = for i = 1 to vertexCount where not deadVerts[i] collect i
-                    local surfaceIds = surfaceLayerIds liveIds
-
-                    gw.setTransform (matrix3 1)
-                    local winX = gw.getWinSizeX()
-                    local winY = gw.getWinSizeY()
-
-                    local bestVertex = 0
-                    local bestVertexDist = 1.0e20
-
-                    for i = 1 to vertexCount where surfaceIds[i] do
-                    (
-                        local wp = getWorldVertex ownerNode i
-                        if wp != undefined do
-                        (
-                            local sp = gw.wTransPoint wp
-                            if sp != undefined and sp.x >= 0 and sp.x < winX and sp.y >= 0 and sp.y < winY do
-                            (
-                                local sp2 = [sp.x as float, sp.y as float]
-                                worldCache[i] = wp
-                                screenCache[i] = sp2
-                                local d2 = distanceSq2D p sp2
-                                if d2 < bestVertexDist do
-                                (
-                                    bestVertexDist = d2
-                                    bestVertex = i
-                                )
-                            )
-                        )
-                    )
-
-                    local vertexThreshold = if distanceType == 1 then amax 6.0 (amin 14.0 weldDistance) else 10.0
-                    local edgeThreshold = amax 5.0 (vertexThreshold * 0.65)
-
-                    if bestVertex > 0 and bestVertexDist <= vertexThreshold*vertexThreshold then
-                    (
-                        setHover #vertex bestVertex worldCache[bestVertex] #(worldCache[bestVertex]) shiftValue
-                    )
-                    else
-                    (
-                        local edgeCount = polyOp.getNumEdges ownerNode.baseObject
-                        local deadEdges = try (polyOp.getDeadEdges ownerNode.baseObject) catch (#{} )
-                        local bestEdge = 0
-                        local bestEdgeDist = 1.0e20
-                        local bestEdgeWorld = #()
-
-                        for edgeIndex = 1 to edgeCount where not deadEdges[edgeIndex] do
-                        (
-                            local edgeVerts = try (polyOp.getEdgeVerts ownerNode.baseObject edgeIndex) catch (undefined)
-                            if edgeVerts != undefined do
-                            (
-                                local aIndex = edgeVerts[1] as integer
-                                local bIndex = edgeVerts[2] as integer
-                                if aIndex > 0 and bIndex > 0 and screenCache[aIndex] != undefined and screenCache[bIndex] != undefined do
-                                (
-                                    local d2 = segmentDistanceSq2D p screenCache[aIndex] screenCache[bIndex]
-                                    if d2 < bestEdgeDist do
-                                    (
-                                        bestEdgeDist = d2
-                                        bestEdge = edgeIndex
-                                        bestEdgeWorld = #(worldCache[aIndex], worldCache[bIndex])
-                                    )
-                                )
-                            )
-                        )
-
-                        if bestEdge > 0 and bestEdgeDist <= edgeThreshold*edgeThreshold then
-                        (
-                            local edgeLevel = classifyEdge bestEdge
-                            setHover edgeLevel bestEdge ((bestEdgeWorld[1]+bestEdgeWorld[2])*0.5) bestEdgeWorld shiftValue
-                        )
-                        else
-                        (
-                            local faceCount = polyOp.getNumFaces ownerNode.baseObject
-                            local deadFaces = try (polyOp.getDeadFaces ownerNode.baseObject) catch (#{} )
-                            local bestFace = 0
-                            local bestFaceDepth = 1.0e20
-                            local bestFaceWorld = #()
-
-                            for faceIndex = 1 to faceCount where not deadFaces[faceIndex] do
-                            (
-                                local faceVerts = try (polyOp.getFaceVerts ownerNode.baseObject faceIndex) catch (undefined)
-                                if faceVerts != undefined and faceVerts.count >= 3 do
-                                (
-                                    local polygon2D = #()
-                                    local polygonWorld = #()
-                                    local depthTotal = 0.0
-                                    local validFace = true
-
-                                    for vertexIndex in faceVerts while validFace do
-                                    (
-                                        if screenCache[vertexIndex] == undefined then validFace = false
-                                        else
-                                        (
-                                            append polygon2D screenCache[vertexIndex]
-                                            append polygonWorld worldCache[vertexIndex]
-                                            local sp = gw.wTransPoint worldCache[vertexIndex]
-                                            depthTotal += sp.z
-                                        )
-                                    )
-
-                                    if validFace and pointInPolygon2D p polygon2D do
-                                    (
-                                        local averageDepth = depthTotal / polygon2D.count
-                                        if averageDepth < bestFaceDepth do
-                                        (
-                                            bestFaceDepth = averageDepth
-                                            bestFace = faceIndex
-                                            bestFaceWorld = polygonWorld
-                                        )
-                                    )
-                                )
-                            )
-
-                            if bestFace > 0 then
-                            (
-                                local center = [0,0,0]
-                                for wp in bestFaceWorld do center += wp
-                                center /= bestFaceWorld.count
-                                setHover #face bestFace center bestFaceWorld shiftValue
-                            )
-                            else
-                            (
-                                local surfaceHit = surfaceHitAt p
-                                if surfaceHit != undefined then
-                                    setHover #surfaceBlank 0 surfaceHit.pos #(surfaceHit.pos) shiftValue
-                                else
-                                    resetHover #outsideSurface shiftValue
-                            )
-                        )
-                    )
-
-                    redrawViews()
-                    true
-                )
-            )
+            local surfaceHit = surfaceHitAt p
+            if surfaceHit != undefined then setHover #surfaceBlank 0 surfaceHit.pos #(surfaceHit.pos) shiftValue
+            else resetHover #outsideSurface shiftValue
         )
+        setNeedsRedraw()
+        true
     ),
 
     fn recordMousePoint clickNo p shiftValue ctrlDown altDown =
@@ -459,7 +271,7 @@ struct MayaQuadDrawR1State
 
     fn drawViewport =
     (
-        if active do
+        if active and hoverLevel != #none and hoverLevel != #outsideSurface do
         (
             gw.setTransform (matrix3 1)
 
@@ -513,14 +325,13 @@ struct MayaQuadDrawR1State
         active = true
         lastTick = 0
         lastStateKey = ""
-        initializeLog()
+        if traceHover do initializeLog()
         resetHover #none false
         statusText = "Active - read-only recognition"
         try (unregisterRedrawViewsCallback MayaQuadDrawR1_DrawCallback) catch()
         registerRedrawViewsCallback MayaQuadDrawR1_DrawCallback
         if refresh do completeRedraw()
-        appendLog ("started work=" + ownerNode.name + " target=" + targetNode.name)
-        format "MQD R1 started. Work: %, Target: %\n" ownerNode targetNode
+        if traceHover do appendLog ("started work=" + ownerNode.name + " target=" + targetNode.name)
         true
     ),
 
@@ -538,9 +349,8 @@ struct MayaQuadDrawR1State
         ownerNode = undefined
         targetNode = undefined
         statusText = "Stopped"
-        appendLog "stopped=true"
-        if refresh do completeRedraw()
-        format "MQD R1 stopped. Geometry was not modified.\n"
+        if traceHover do appendLog "stopped=true"
+        if refresh do setNeedsRedraw()
         true
     )
 )

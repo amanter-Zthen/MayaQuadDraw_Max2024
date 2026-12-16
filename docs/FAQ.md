@@ -35,9 +35,15 @@ MQD多边形绘制参考 Maya 的操作方式，把 Max 分散的四个多边形
 
 **Which upper modifiers are supported?** Only the tested standard TurboSmooth and OpenSubdiv paths over an Editable Poly base object are validated. Other modifiers/combinations and special GPU modes are untested. Avoid editing underneath them with MQD. Back up first; crashes, broken history and data damage are possible outside the validated scope, at your own risk.
 
+## 如何松弛和调整圆圈大小？
+
+在网格内部按住 Shift 拖动，松开鼠标左键或 Shift 即可结束笔划。按 Tab 打开参数面板。v1.2.0 的默认半径为 72 个视口逻辑像素，直径为 144。想恢复小圈，请将半径设为 36。边界拖动仍然用于延展。
+
+**How do I change the Relax brush?** Shift-drag inside the mesh. Press Tab for settings. The default radius is 72 logical viewport pixels. Set it to 36 for the smaller brush. Dragging a boundary with Shift still extends it.
+
 ## 参数窗在哪里？为什么自动焊接要撤销两次？
 
-v1.1.0 默认不弹出参数窗。在 MQD 绘制视口中按 **Tab** 开关面板，也可运行独立设置动作。参数框内部的 Tab 保持字段切换，退出 MQD 后恢复 Max 原有 Tab 行为。
+MQD 默认不弹出参数窗。在 MQD 绘制视口中按 **Tab** 开关面板，也可运行独立设置动作。参数框内部的 Tab 保持字段切换，退出 MQD 后恢复 Max 原有 Tab 行为。
 
 移动与自动焊接分成两条原生历史记录：**先撤焊接、再撤移动**。这是本版明确的操作方式，不做单步合并。普通未焊接的移动仍是一条记录；选择上层修改器或退出后再撤销，不会重新启动 MQD。
 

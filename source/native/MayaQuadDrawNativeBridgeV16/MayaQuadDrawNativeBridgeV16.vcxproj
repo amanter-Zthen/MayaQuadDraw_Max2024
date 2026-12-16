@@ -40,6 +40,7 @@
       <AdditionalLibraryDirectories>$(MaxSdkLib);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <ModuleDefinitionFile>$(MSBuildProjectDirectory)\MayaQuadDrawNativeBridgeV16.def</ModuleDefinitionFile>
       <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalOptions>/PDBALTPATH:$(TargetName).pdb %(AdditionalOptions)</AdditionalOptions>
       <ProgramDatabaseFile>$(OutDir)$(TargetName).pdb</ProgramDatabaseFile>
       <StripPrivateSymbols>$(OutDir)$(TargetName)_public.pdb</StripPrivateSymbols>
     </Link>
@@ -48,6 +49,12 @@
     <ClCompile Include="MayaQuadDrawNativeBridgeV16.cpp" />
     <ClInclude Include="VisibilityDepthMath.h" />
     <ClInclude Include="StepBuildCandidateRules.h" />
+    <ClInclude Include="InteractionQuery.h" />
+    <ClInclude Include="SpatialOrder.h" />
+    <ClInclude Include="..\MayaQuadDrawInternalRelaxV21\RelaxPath.h" />
+    <ClInclude Include="..\MayaQuadDrawInternalRelaxV21\RelaxStroke.h" />
+    <ClInclude Include="..\MayaQuadDrawInternalRelaxV21\RelaxHover.h" />
+    <ClInclude Include="..\MayaQuadDrawInternalRelaxV21\RelaxSurface.h" />
     <ClInclude Include="..\MayaQuadDrawNativeBridgeV15\SettingsTabPolicy.h" />
   </ItemGroup>
   <ItemGroup>

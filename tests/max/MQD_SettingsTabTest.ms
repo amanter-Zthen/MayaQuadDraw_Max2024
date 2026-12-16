@@ -27,7 +27,7 @@ struct MQDSettingsTabTestState
     fn run n =
     (
         if not isValidNode n or not matchPattern n.name pattern:"MQD_TabTrial_*" do throw "Explicit Tab test fixture required"
-        if MayaQuadDrawInstalledRuntimeVersion != "1.1.0-max2024" do throw "MQD 1.1.0 runtime required"
+        if MayaQuadDrawInstalledRuntimeVersion != "1.2.0-max2024" do throw "MQD 1.2.0 runtime required"
         if not MayaQuadDrawR6.active or MayaQuadDrawR6.ownerNode != n or not PBTrackGetToolActive() do throw "Active test session required"
         if MayaQuadDrawR6.historyPending or MayaQuadDrawR6.contextPending do throw "Wait for host context to settle"
         if theHold.Holding() or theHold.IsSuspended() do throw "Idle native Undo context required"

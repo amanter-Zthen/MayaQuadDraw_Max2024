@@ -1,6 +1,7 @@
 #include <limits>
 #include "VisibilityDepthMath.h"
 #include "StepBuildCandidateRules.h"
+#include "SpatialOrder.h"
 
 #include <triobj.h>
 #include <maxscript/foundation/arrays.h>
@@ -13,7 +14,7 @@
 #define MQD_NATIVE_BRIDGE_CLASS_ID_B 0x3f157b47
 #define MQD_NATIVE_BRIDGE_CLASS_NAME _T("Maya Quad Draw Native Bridge V16")
 #define MQD_NATIVE_BRIDGE_DESCRIPTION _T("Maya Quad Draw V16 native visibility and input bridge for 3ds Max 2024")
-#define MQD_NATIVE_BRIDGE_VERSION_STRING _T("0.17.9-max2024-v16-settings-tab")
+#define MQD_NATIVE_BRIDGE_VERSION_STRING _T("0.17.15-max2024-v16-interaction")
 #include "../MayaQuadDrawNativeBridgeV15/MayaQuadDrawNativeBridgeV15.cpp"
 
 namespace
@@ -139,82 +140,63 @@ namespace
         return (triangle.a + triangle.b + triangle.c) / 3.0f;
     }
 
-    int BuildVisibilityBvhNode(TargetTriangleCache& cache, int first, int count)
+    // Compute each primitive's bounds exactly once, then propagate the
+    // union upwards. Repeated full-range rescans dominated the first pick.
+    int BuildVisibilityBvhNode(TargetTriangleCache& cache, const std::vector<mqd_spatial::Key>& keys,
+                               int first, int end)
     {
-        VisibilityBvhNode node;
-        node.minimum = Point3(
-            std::numeric_limits<float>::max(),
-            std::numeric_limits<float>::max(),
-            std::numeric_limits<float>::max());
-        node.maximum = Point3(
-            -std::numeric_limits<float>::max(),
-            -std::numeric_limits<float>::max(),
-            -std::numeric_limits<float>::max());
-        Point3 centroidMinimum = node.minimum;
-        Point3 centroidMaximum = node.maximum;
-
-        for (int offset = 0; offset < count; ++offset)
+        const int id=static_cast<int>(cache.bvhNodes.size());
+        cache.bvhNodes.emplace_back();
+        if (end-first<=8)
         {
-            const VisibilityTriangle& triangle = cache.triangles[static_cast<size_t>(cache.triangleOrder[static_cast<size_t>(first + offset)])];
-            node.minimum = MinimumPoint(node.minimum, TriangleMinimum(triangle));
-            node.maximum = MaximumPoint(node.maximum, TriangleMaximum(triangle));
-            const Point3 center = TriangleCenter(triangle);
-            centroidMinimum = MinimumPoint(centroidMinimum, center);
-            centroidMaximum = MaximumPoint(centroidMaximum, center);
+            auto& node=cache.bvhNodes[id];
+            node.first=first;
+            node.count=end-first;
+            const auto& firstTri=cache.triangles[keys[first].index];
+            node.minimum=TriangleMinimum(firstTri);
+            node.maximum=TriangleMaximum(firstTri);
+            for (int j=first+1; j<end; ++j) {
+                const auto& tri=cache.triangles[keys[j].index];
+                node.minimum=MinimumPoint(node.minimum,TriangleMinimum(tri));
+                node.maximum=MaximumPoint(node.maximum,TriangleMaximum(tri));
+            }
+            return id;
         }
-
-        const int nodeIndex = static_cast<int>(cache.bvhNodes.size());
-        cache.bvhNodes.push_back(node);
-        if (count <= 8)
-        {
-            cache.bvhNodes[static_cast<size_t>(nodeIndex)].first = first;
-            cache.bvhNodes[static_cast<size_t>(nodeIndex)].count = count;
-            return nodeIndex;
-        }
-
-        const Point3 centroidExtent = centroidMaximum - centroidMinimum;
-        int axis = 0;
-        if (centroidExtent.y > centroidExtent.x && centroidExtent.y >= centroidExtent.z)
-        {
-            axis = 1;
-        }
-        else if (centroidExtent.z > centroidExtent.x && centroidExtent.z > centroidExtent.y)
-        {
-            axis = 2;
-        }
-
-        const int leftCount = count / 2;
-        const int middle = first + leftCount;
-        std::nth_element(
-            cache.triangleOrder.begin() + first,
-            cache.triangleOrder.begin() + middle,
-            cache.triangleOrder.begin() + first + count,
-            [&cache, axis](int a, int b)
-            {
-                return Component(TriangleCenter(cache.triangles[static_cast<size_t>(a)]), axis) <
-                    Component(TriangleCenter(cache.triangles[static_cast<size_t>(b)]), axis);
-            });
-
-        const int left = BuildVisibilityBvhNode(cache, first, leftCount);
-        const int right = BuildVisibilityBvhNode(cache, middle, count - leftCount);
-        cache.bvhNodes[static_cast<size_t>(nodeIndex)].left = left;
-        cache.bvhNodes[static_cast<size_t>(nodeIndex)].right = right;
-        return nodeIndex;
+        const int mid=mqd_spatial::split(keys,first,end);
+        const int left=BuildVisibilityBvhNode(cache,keys,first,mid);
+        const int right=BuildVisibilityBvhNode(cache,keys,mid,end);
+        auto& node=cache.bvhNodes[id];
+        node.left=left;
+        node.right=right;
+        node.minimum=MinimumPoint(cache.bvhNodes[left].minimum,cache.bvhNodes[right].minimum);
+        node.maximum=MaximumPoint(cache.bvhNodes[left].maximum,cache.bvhNodes[right].maximum);
+        return id;
     }
 
     void BuildVisibilityBvh(TargetTriangleCache& cache)
     {
-        cache.triangleOrder.resize(cache.triangles.size());
-        for (size_t index = 0; index < cache.triangleOrder.size(); ++index)
-        {
-            cache.triangleOrder[index] = static_cast<int>(index);
-        }
+        const int n=static_cast<int>(cache.triangles.size());
+        cache.triangleOrder.resize(n);
         cache.bvhNodes.clear();
-        cache.bvhNodes.reserve(cache.triangles.size() * 2);
-        if (!cache.triangles.empty())
-        {
-            BuildVisibilityBvhNode(cache, 0, static_cast<int>(cache.triangles.size()));
+        if (!n) return;
+        Point3 low=TriangleCenter(cache.triangles.front()), high=low;
+        for (const auto& t:cache.triangles) {
+            const Point3 center=TriangleCenter(t);
+            low=MinimumPoint(low,center);
+            high=MaximumPoint(high,center);
         }
+        const auto extent=high-low;
+        auto scale=[](float width){return width>0.f ? 1023.f/width : 0.f;};
+        const float sx=scale(extent.x), sy=scale(extent.y), sz=scale(extent.z);
+        std::vector<mqd_spatial::Key> keys(n);
+        for (int i=0;i<n;++i) {
+            const Point3 q=TriangleCenter(cache.triangles[i])-low;
+            keys[i]={mqd_spatial::encode(q.x*sx,q.y*sy,q.z*sz),i};
+        }
+        mqd_spatial::order(keys);
+        for (int i=0;i<n;++i) cache.triangleOrder[i]=keys[i].index;
+        cache.bvhNodes.reserve(n/2+1);
+        BuildVisibilityBvhNode(cache,keys,0,n);
     }
 
     bool BuildTargetTriangleCache(INode* targetNode)
@@ -254,10 +236,13 @@ namespace
         }
 
         const Mesh& mesh = triObject->GetMesh();
-        std::vector<VisibilityTriangle> triangles;
         const int meshFaceCount = static_cast<int>(mesh.numFaces);
         const int meshVertexCount = static_cast<int>(mesh.numVerts);
+        g_targetTriangleCache.Clear();
+        auto& triangles=g_targetTriangleCache.triangles;
         triangles.reserve(static_cast<size_t>(std::max(0, meshFaceCount)));
+        std::vector<Point3> positions(meshVertexCount);
+        for (int i=0;i<meshVertexCount;++i) positions[i]=mesh.verts[i]*objectTM;
 
         for (int faceIndex = 0; faceIndex < meshFaceCount; ++faceIndex)
         {
@@ -272,9 +257,9 @@ namespace
             }
 
             VisibilityTriangle triangle;
-            triangle.a = mesh.verts[aIndex] * objectTM;
-            triangle.b = mesh.verts[bIndex] * objectTM;
-            triangle.c = mesh.verts[cIndex] * objectTM;
+            triangle.a = positions[aIndex];
+            triangle.b = positions[bIndex];
+            triangle.c = positions[cIndex];
             triangle.normal = NormalizedOrZero(CrossProd(triangle.b - triangle.a, triangle.c - triangle.a));
             triangle.faceIndex = faceIndex;
             if (Length(triangle.normal) > kRayParallelEpsilon)
@@ -293,7 +278,6 @@ namespace
         g_targetTriangleCache.time = time;
         g_targetTriangleCache.evaluatedObject = object;
         g_targetTriangleCache.objectTM = objectTM;
-        g_targetTriangleCache.triangles.swap(triangles);
         BuildVisibilityBvh(g_targetTriangleCache);
         return !g_targetTriangleCache.triangles.empty();
     }
@@ -360,7 +344,10 @@ namespace
             return;
         }
 
-        std::vector<int> nodeStack;
+        // Traversal is synchronous and never calls back into Max or script.
+        // Reserve once per thread instead of allocating per visibility ray.
+        static thread_local std::vector<int> nodeStack;
+        nodeStack.clear();
         nodeStack.push_back(0);
         while (!nodeStack.empty())
         {
@@ -406,18 +393,17 @@ namespace
             return;
         }
 
-        std::vector<VisibilityHit> uniqueHits;
-        uniqueHits.reserve(hits.size());
+        size_t uniqueCount = 0;
         const VisibilityBvhNode& rootBounds = g_targetTriangleCache.bvhNodes.front();
         const float mergeEpsilon = std::max(1.0e-6f, Length(rootBounds.maximum - rootBounds.minimum) * 1.0e-7f);
         for (const VisibilityHit& hit : hits)
         {
-            if (uniqueHits.empty() || std::abs(hit.parameter - uniqueHits.back().parameter) > mergeEpsilon)
+            if (!uniqueCount || std::abs(hit.parameter - hits[uniqueCount-1].parameter) > mergeEpsilon)
             {
-                uniqueHits.push_back(hit);
+                hits[uniqueCount++] = hit;
             }
         }
-        hits.swap(uniqueHits);
+        hits.resize(uniqueCount);
     }
 
     bool ScreenRay(ViewExp& viewport, float screenX, float screenY, Ray& worldRay)
@@ -576,7 +562,7 @@ namespace
             candidateRay.p = candidateWorld-centerRay.dir*static_cast<float>(depth);
         }
 
-        std::vector<VisibilityHit> hits;
+        static thread_local std::vector<VisibilityHit> hits;
         CollectSortedTargetHits(candidateRay, hits);
         if (hits.empty())
         {
@@ -806,8 +792,8 @@ namespace
     }
 }
 
-// Read-only candidate-domain query. Ordinary picking and welding still use
-// FilterSurfaceIds. The caller intersects this result with that layer filter.
+// Read-only candidate-domain query. Ordinary picking and welding share the
+// same surface test, without the Step Build mask.
 Value* FilterStepBuildIdsImpl(Value** argList, bool sourceOnly)
 {
     INode* owner = argList[0]->to_node();
@@ -1040,11 +1026,7 @@ Value* CreateFaceSafeImpl(Value** argList, bool strictStepBuild)
         return &undefined;
     }
     theHold.Accept(_T("MQD Safe Face"));
-    char record[192];
-    snprintf(record, sizeof(record),
-        "face.safe.committed=true geometryUnchanged=true undo=native-topology records=%d parentHoldDepth=%d\r\n",
-        theHold.GetGlobalPutCount() - putCountBefore, theHold.GetBeginDepth());
-    AppendCallbackLog(record);
+    // The successful cycle is already included in the Core session summary.
     return Integer::intern(face + 1);
 }
 
@@ -1059,3 +1041,7 @@ Value* MQDNativeV16CommitStepBuildFace_cf(Value** argList, int count)
     check_arg_count(MQDNativeV16CommitStepBuildFace, 2, count);
     return CreateFaceSafeImpl(argList, true);
 }
+
+#include "../MayaQuadDrawInternalRelaxV21/RelaxStroke.h"
+#include "../MayaQuadDrawInternalRelaxV21/RelaxHover.h"
+#include "InteractionQuery.h"

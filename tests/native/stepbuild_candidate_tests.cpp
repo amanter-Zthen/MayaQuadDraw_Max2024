@@ -34,6 +34,8 @@ int main()
             if (face) mask.MarkFaceVertex(0);
             if (edge) mask.MarkEdgeVertex(0, edge==2);
             if (seed) mask.SeedFacingFaceVertex(0);
+            require(mask.Loose(0)==!face, "loose classification ignores camera and hidden flags");
+            require(mask.Internal(0)==(face && edge!=2), "interior blockers stay separate from eligibility");
             const bool expected = !dead && !hidden && (!face || seed) && (edge==0 || edge==2);
             require(mask.Eligible(0, dead!=0, hidden!=0)==expected, "native source-domain and boundary eligibility truth table");
             require(mask.SourceEligible(0,dead!=0,hidden!=0)==(!dead && !hidden && (!face || seed)), "source domain remains distinct from post-selection boundary eligibility");

@@ -1,9 +1,10 @@
 ﻿/*
-Maya Quad Draw 1.1 for 3ds Max 2024.
+Maya Quad Draw 1.2 for 3ds Max 2024.
 
     V16 owns the PBStartTrack channel, preserves the V15 input ABI, and adds
     Maya-style target-surface visibility filtering for hover and possible faces.
-    Motion remains a click until it crosses a DPI-scaled six-pixel threshold.
+    A confirmed component can move on the first delta. A Shift stroke in
+    the mesh interior starts at one logical pixel. Other drags use six.
     - Surface-blank click: native PolyBPolyDrawBuild creates one point.
     - Vertex drag: real mouseMove/mousePoint events are forwarded to native Move.
     - Shift + surface-blank click: ordered node-local EPoly creation with Undo.
@@ -18,18 +19,15 @@ Maya Quad Draw 1.1 for 3ds Max 2024.
     - Shift-hover inside a closed three-edge boundary hole: purple triangle
       preview; Shift-click fills it through the same guarded native face entry.
     - Three loose dots never form a triangle candidate.
-    - Shift + boundary-edge click: blocked (no drag, no extension).
+    - Shift + rim click: recheck the indicated cycle before a fill.
     - Shift + surface-blank drag: blocked (not a click, not an edge drag).
     - Vertex release near another visible vertex: weld the dragged vertex to it.
     - Edge drag: call native Drag with its Shift behavior internally.
     - Face drag: call native Drag with its Ctrl behavior internally.
     - Preview and commit share one Maya-style topology gate, preventing folded,
       overlapping, crossing, diagonal-spanning and non-manifold candidates.
-    - Shift-drag beginning on an internal component runs SDK-native Relax in
-      this same PBStartTrack session. No Painter handoff or tool switch occurs.
-    - The native viewport supplies the cursor coordinates, covered internal
-      vertices are equal-weighted, boundary vertices remain locked, and each
-      step is projected back to the picked surface.
+    - Shift-drag inside the control cage runs continuous surface-constrained
+      Relax. The V16 input bridge owns both sampling and the target index.
 */
 
 global MayaQuadDrawR1
@@ -59,12 +57,10 @@ global MayaQuadDrawUI_Toggle
 global MayaQuadDrawUIPosition
 global MayaQuadDrawUI_ReadPosition
 global MayaQuadDrawUI_SavePosition
-global MayaQuadDrawR16_PainterActivate
-global MayaQuadDrawR16_PainterResume
 global MayaQuadDrawRootPath
 global MayaQuadDrawInstalledRuntimeVersion
 
-MayaQuadDrawInstalledRuntimeVersion = "1.1.0-max2024"
+MayaQuadDrawInstalledRuntimeVersion = "1.2.0-max2024"
 
 try (if MayaQuadDrawR6 != undefined and MayaQuadDrawR6.active do MayaQuadDrawR6.stopManual()) catch()
 
@@ -74,7 +70,7 @@ fileIn (MayaQuadDrawRootPath + "runtime\\MayaQuadDraw_CandidatePreview.ms")
 
 struct MayaQuadDrawUIStateStruct
 (
-    relaxRadius = 20.0,
+    relaxRadius = 72.0,
     relaxFocus = 50.0,
     relaxStrength = 1.0,
     weldDistance = 10.0,
@@ -169,7 +165,7 @@ if MayaQuadDrawUIPosition == undefined do MayaQuadDrawUIPosition = MayaQuadDrawU
 
 rollout MayaQuadDrawUIRollout "参数" width:196 height:118
 (
-    spinner radiusSpinner "松弛半径:" range:[1.0,500.0,20.0] type:#float scale:0.5 fieldWidth:70 pos:[10,8]
+    spinner radiusSpinner "半径 (px):" range:[1.0,500.0,72.0] type:#float scale:0.5 fieldWidth:70 pos:[10,8]
     spinner focusSpinner "松弛焦距:" range:[0,100,50] type:#integer scale:1 fieldWidth:70 pos:[10,35]
     spinner strengthSpinner "松弛强度:" range:[0.0,1.0,1.0] type:#float scale:0.01 fieldWidth:70 pos:[10,62]
     spinner weldSpinner "自动焊接:" range:[0.1,1000.0,10.0] type:#float scale:0.1 fieldWidth:70 pos:[10,89]
@@ -245,16 +241,18 @@ struct MayaQuadDrawR6State
     borderBeforeFaces = 0,
     relaxGestureActive = false,
     relaxReleasePending = false,
-    painterHandoffPending = false,
-    painterHandoffInProgress = false,
-    painterSessionOwned = false,
-    painterExitRequested = false,
-    relaxStartFace = 0,
+    relaxLastPoint = undefined,
+    relaxHoverPoint = undefined,
+    relaxRing = (for i=0 to 47 collect [cos(i*7.5),sin(i*7.5),0]),
     relaxMoveEvents = 0,
     relaxChangedSteps = 0,
     relaxStrokeCommits = 0,
+    lastRelaxReport = "",
     moveGestureActive = false,
     moveStartVertex = 0,
+    lastMoveTimings = #(),
+    moveBeginMs = 0,
+    movePeakMs = 0,
     moveStartLevel = #none,
     moveStartIndex = 0,
     moveAffectedVerts = #{},
@@ -286,6 +284,7 @@ struct MayaQuadDrawR6State
     vertexDeleteCommits = 0,
     edgeDeleteCommits = 0,
     faceDeleteCommits = 0,
+    lastInputView = 0,
     lastFreeHoverLevel = #none,
     lastFreeHoverIndex = 0,
     lastFreePoint = [0,0],
@@ -313,52 +312,44 @@ struct MayaQuadDrawR6State
     savedPDAutoWeld = undefined,
     savedPickObject = undefined,
     savedPDTool = 0,
+    drawingLevel = 1,
     pluginPath = MayaQuadDrawRootPath + "plugins\\MayaQuadDrawNativeBridge_v16.dlx",
-    internalRelaxPluginPath = MayaQuadDrawRootPath + "plugins\\MayaQuadDrawInternalRelax_v20.dlx",
     logPath = MayaQuadDrawRootPath + "logs\\MayaQuadDraw.log",
 
     -- MAXScript binds struct functions in declaration order. These members
     -- are called by earlier handlers and must be visible when those compile.
     fn abortSession eventValue shiftValue ctrlValue altValue = false,
     fn finishRelaxGesture cancelValue reasonText = false,
-    fn resumeAfterPainter = false,
+    fn physicalShiftDown = false,
+    fn previewShiftAt p = false,
     fn stopManual = false,
     fn completeExit reasonText endNativeTrack:true restoreContext:true = false,
 
+    -- Diagnostics in memory on the mouse path. One bounded write on exit.
+    sessionNotes = #(),
     fn appendLog textValue =
     (
-        local stream = undefined
-        local written = false
-        try
-        (
-            stream = openFile logPath mode:"a"
-            if stream != undefined do
-            (
-                format "%\r\n" textValue to:stream
-                written = true
-            )
-        )
-        catch()
-        if stream != undefined do try (close stream) catch()
-        written
+        if sessionNotes.count >= 256 do deleteItem sessionNotes 1
+        append sessionNotes textValue
+        true
     ),
 
     fn initializeLog =
     (
-        local newFile = not doesFileExist logPath
-        local stream = if newFile then createFile logPath else openFile logPath mode:"a"
-        if newFile do
+        sessionNotes = #("--- MQD V16 interaction session ---")
+        true
+    ),
+
+    fn flushSessionNotes =
+    (
+        local stream = undefined
+        try
         (
-            format "MQD R20 SDK PAINT DEFORM DENSE-STROKE RELAX PROBE\r\n" to:stream
-            format "R9 preserved | Shift hover dot/open edge/blank selects possible face\r\n" to:stream
-            format "native Drag mapping: vertex=Normal edge=Shift polygon=Ctrl\r\n" to:stream
-            format "Ctrl+Alt click deletes hovered vertex/edge/face; Ctrl+Shift boundary drag extends a full loop.\r\n" to:stream
-            format "Ctrl+click embeds Autodesk Swift Loop and inserts at the cursor position.\r\n" to:stream
-            format "Shift-hover previews a closed triangle hole in purple; Shift-click fills it.\r\n" to:stream
-            format "native intent threshold=6 logical pixels scaled by viewport DPI; R6 recovery remains emergency-only\r\n" to:stream
-        )
-        format "\r\n--- NEW R20 SDK PAINT DEFORM DENSE-STROKE SESSION ---\r\n" to:stream
-        close stream
+            stream = openFile logPath mode:"a"
+            if stream == undefined do stream = createFile logPath
+            if stream != undefined do for line in sessionNotes do format "%\r\n" line to:stream
+        ) catch()
+        if stream != undefined do try (close stream) catch()
         true
     ),
 
@@ -413,7 +404,7 @@ struct MayaQuadDrawR6State
             classOf ownerNode.baseObject == Editable_Poly and ownerNode.baseObject == sessionBaseObject and
             selection.count == 1 and selection[1] == ownerNode and
             getCommandPanelTaskMode() == #modify and modPanel.getCurrentObject() == sessionBaseObject and
-            subObjectLevel == 1
+            subObjectLevel == drawingLevel
         )
         catch (false)
     ),
@@ -440,6 +431,8 @@ struct MayaQuadDrawR6State
         contextPending = true
         if kind == #history do
         (
+            if relaxGestureActive do finishRelaxGesture true "History changed"
+            relaxHoverPoint = undefined
             historyPending = true
             -- Forget index-based preview data before Undo can replace it.
             -- Host geometry and its Undo records remain entirely native.
@@ -492,10 +485,20 @@ struct MayaQuadDrawR6State
         else
         (
             local settingsRequested = flags == 4 and not historyPending and not contextPending
+            if (bit.and flags 8)!=0 and not physicalShiftDown() do
+            (
+                if relaxGestureActive do finishRelaxGesture false "Shift key up"
+                if relaxHoverPoint != undefined do (relaxHoverPoint=undefined; setNeedsRedraw())
+                if not borderGestureActive and not relaxReleasePending and (bit.and flags 32)==0 do
+                    MayaQuadDrawR3.updatePreview [0,0] false
+            )
+            if flags == 16 and not historyPending and not contextPending and physicalShiftDown() and
+                not (relaxGestureActive or borderGestureActive or moveGestureActive or relaxReleasePending) do
+                previewShiftAt (currentPoint())
             if historyPending do
             (
                 invalidateRecognition "Host Undo/Redo settled"
-                if not moveGestureActive and not borderGestureActive and not relaxGestureActive do
+                if not moveGestureActive and not borderGestureActive and not relaxGestureActive and not relaxReleasePending do
                 (
                     local inputFn = globalVars.get #MQDNativeV16SessionResetInput
                     inputFn sessionToken
@@ -521,14 +524,16 @@ struct MayaQuadDrawR6State
         else true
     ),
 
-    fn refreshRecognition shiftValue ctrlValue altValue recordFree:false preservePreview:false =
+    fn refreshRecognition shiftValue ctrlValue altValue recordFree:false preservePreview:false atPoint:undefined =
     (
-        local p = currentPoint()
+        relaxHoverPoint = undefined
+        local p = if atPoint == undefined then currentPoint() else atPoint
         local deleteChord = ctrlValue and altValue and not shiftValue
         local recognitionAlt = if deleteChord then false else altValue
         local previewShift = shiftValue and not ctrlValue and not altValue
-        MayaQuadDrawR1.updateHover p shiftValue ctrlValue recognitionAlt false force:(not recordFree)
-        if not preservePreview do MayaQuadDrawR3.updatePreview p previewShift
+        local recognized = MayaQuadDrawR1.updateHover p shiftValue ctrlValue recognitionAlt false force:(not recordFree)
+        if not recognized then MayaQuadDrawR3.invalidateCaches "Recognition unavailable"
+        else if not preservePreview do MayaQuadDrawR3.updatePreview p previewShift
         if recordFree do
         (
             local setMoveHintFn = try (globalVars.get #MQDNativeV15SetMoveHint) catch (undefined)
@@ -574,7 +579,8 @@ struct MayaQuadDrawR6State
 
     fn nativeSwiftLoopEvent eventValue =
     (
-        local beforeLive = liveTopologyCounts()
+        local auditTopology = eventValue == #mousePoint
+        local beforeLive = if auditTopology then liveTopologyCounts() else undefined
         local nativeResult = #continue
         local exceptionText = "none"
 
@@ -588,12 +594,18 @@ struct MayaQuadDrawR6State
             nativeResult = #continue
         )
 
-        if eventValue == #mousePoint do try (update ownerNode) catch()
+        if not auditTopology do
+        (
+            if eventValue == #freeMove or eventValue == #mouseMove do swiftLoopPreviewActive = true
+            if exceptionText != "none" do appendLog ("Swift Loop preview failed " + exceptionText)
+            setNeedsRedraw()
+            return nativeResult
+        )
+        try (update ownerNode) catch()
         local afterLive = liveTopologyCounts()
         local topologyChanged = beforeLive[1] != afterLive[1] or beforeLive[2] != afterLive[2] or beforeLive[3] != afterLive[3]
 
         if topologyChanged do swiftLoopCommits += 1
-        if eventValue == #freeMove or eventValue == #mouseMove do swiftLoopPreviewActive = true
         if topologyChanged do
         (
             swiftLoopPreviewActive = false
@@ -616,7 +628,7 @@ struct MayaQuadDrawR6State
             MayaQuadDrawR3.clearCandidate "Native Swift Loop inserted"
             try (MayaQuadDrawR1.resetHover #none false) catch()
         )
-        redrawViews()
+        setNeedsRedraw()
         nativeResult
     ),
 
@@ -635,7 +647,7 @@ struct MayaQuadDrawR6State
             swiftLoopSessionArmed = false
             swiftLoopHandoffs += 1
             appendLog ("SwiftLoop gentle handoff=" + (swiftLoopHandoffs as string) + " reason=" + reasonText + " result=" + (nativeResult as string) + " exception=" + exceptionText)
-            completeRedraw()
+            setNeedsRedraw()
             true
         )
     ),
@@ -732,17 +744,54 @@ struct MayaQuadDrawR6State
             line += " liveBefore=" + (beforeLive as string) + " liveAfter=" + (afterLive as string)
             line += " exception=" + exceptionText
             appendLog line
-            format "MQD R16: %\n" line
-
             MayaQuadDrawR3.clearCandidate "Context delete completed"
             try (MayaQuadDrawR1.resetHover #none false) catch()
-            completeRedraw()
+            setNeedsRedraw()
             successValue
         )
     ),
 
-    fn directFaceCommit clickPoint:undefined =
+    -- Use the button-down location, not the position after a short click.
+    -- A cold Shift click gets one fresh evaluation. A displayed candidate
+    -- always goes through exact-cycle validation and can never be replaced.
+    fn resolveFaceClick p immediate:false =
     (
+        local hadCandidate = MayaQuadDrawR3.candidateValid
+        refreshRecognition true false false preservePreview:true atPoint:p
+        local levelValue = MayaQuadDrawR1.hoverLevel
+        if levelValue != #surfaceBlank and levelValue != #vertex and levelValue != #boundaryEdge do return false
+        if not hadCandidate do
+        (
+            -- A click without a frame must be inside the polygon itself.
+            -- Outline tolerance remains available for explicit previews.
+            if not MayaQuadDrawR3.refreshVisibleCaches() do return false
+            if not (MayaQuadDrawR3.buildCandidate p immediate:immediate) do return false
+            -- No painted frame yet. Only an enclosed hole may own a rim hit.
+            if (levelValue != #surfaceBlank and not MayaQuadDrawR3.candidateIsHole and MayaQuadDrawR3.candidateKind != #triangleHole) or
+               not (MayaQuadDrawR3.pointInPolygon2D p MayaQuadDrawR3.candidateScreen) do
+            (
+                MayaQuadDrawR3.clearCandidate "Click is outside the open region"
+                return false
+            )
+        )
+        MayaQuadDrawR3.candidateValid
+    ),
+
+    fn directFaceCommit clickPoint:undefined resolveAtPress:false =
+    (
+        local pointValue = if clickPoint == undefined then currentPoint() else clickPoint
+        -- Only a new candidate constructed synchronously in this call can
+        -- use this event's visibility samples. A displayed preview always
+        -- needs fresh inputs, even when the vertex/face counts are unchanged.
+        local freshInput = resolveAtPress and not MayaQuadDrawR3.candidateValid
+        if resolveAtPress and not (resolveFaceClick pointValue immediate:true) do
+        (
+            statusText = "Shift click blocked: " + (MayaQuadDrawR1.hoverLevel as string)
+            appendLog statusText
+            MayaQuadDrawR3.clearCandidate "Shift click did not validate the displayed preview"
+            setNeedsRedraw()
+            return false
+        )
         local candidateCount = MayaQuadDrawR3.candidateVerts.count
         if not MayaQuadDrawR3.candidateValid or not (candidateCount == 3 or candidateCount == 4) then
         (
@@ -754,14 +803,13 @@ struct MayaQuadDrawR6State
         (
             -- Re-run the same final geometry + visible-surface gate used by
             -- Shift preview so a stale/cross-layer candidate cannot commit.
-            local pointValue = if clickPoint == undefined then currentPoint() else clickPoint
-            local validationResult = MayaQuadDrawR3.validateCandidateForCommit ownerNode (deepCopy MayaQuadDrawR3.candidateVerts) pointValue
+            local validationResult = MayaQuadDrawR3.validateCandidateForCommit ownerNode (deepCopy MayaQuadDrawR3.candidateVerts) pointValue strictNativeNext:true sameEventInput:freshInput
             if not validationResult[1] do
             (
                 statusText = "Direct face blocked: " + MayaQuadDrawR3.lastValidationReason
                 appendLog statusText
                 MayaQuadDrawR3.clearCandidate MayaQuadDrawR3.lastValidationReason
-                redrawViews()
+                setNeedsRedraw()
                 return false
             )
 
@@ -820,10 +868,16 @@ struct MayaQuadDrawR6State
             if successValue do line += " actualIds=" + ((polyOp.getFaceVerts ownerNode.baseObject nativeResult) as string)
             line += " time=" + (localTime as string)
             appendLog line
-            format "MQD R16: %\n" line
-
-            MayaQuadDrawR3.clearCandidate (if successValue then (faceName + " committed") else ("Native CreateFace rejected " + faceName))
-            redrawViews()
+            MayaQuadDrawR3.invalidateCaches (if successValue then (faceName + " committed") else ("Native CreateFace rejected " + faceName))
+            -- This native tracker can return to an idle viewport without a
+            -- MAXScript redraw flush. Present the committed face once, after
+            -- the undo scope and preview cleanup. Keep motion asynchronous.
+            if successValue then
+            (
+                MayaQuadDrawR1.resetHover #none false
+                redrawViews()
+            )
+            else setNeedsRedraw()
             successValue
         )
     ),
@@ -855,15 +909,28 @@ struct MayaQuadDrawR6State
         line += " deltas=V" + ((afterVerts-beforeVerts) as string) + "/E" + ((afterEdges-beforeEdges) as string) + "/F" + ((afterFaces-beforeFaces) as string)
         line += " after=" + countsText() + " exception=" + exceptionText
         appendLog line
-        format "MQD R16: %\n" line
-
         MayaQuadDrawR3.clearCandidate (if successValue then "Point created" else "Point creation returned no change")
-        redrawViews()
+        setNeedsRedraw()
         nativeResult
     ),
 
     fn canArmMove =
     (
+        -- A captured press supersedes potentially stale free-move state. Do
+        -- not recompute the hit on later deltas of a claimed move.
+        local pressFn = globalVars.get #MQDNativeV16PressPoint
+        local pointValue = pressFn false
+        if pointValue != undefined do
+        (
+            if not (MayaQuadDrawR1.updateHover pointValue false false false false force:true) do return false
+            lastFreeHoverLevel = MayaQuadDrawR1.hoverLevel
+            lastFreeHoverIndex = MayaQuadDrawR1.hoverIndex
+            lastFreeTick = timeStamp()
+            lastFreePoint = pointValue
+            if not (lastFreeHoverLevel == #vertex or lastFreeHoverLevel == #boundaryEdge or lastFreeHoverLevel == #interiorEdge or lastFreeHoverLevel == #face) do return false
+            local claim = globalVars.get #MQDNativeV16ClaimMove
+            return (claim())
+        )
         local elapsed = timeStamp()-lastFreeTick
         local p = currentPoint()
         local dx = p.x-lastFreePoint.x
@@ -983,40 +1050,12 @@ struct MayaQuadDrawR6State
     fn findAutoWeldTarget movedVertex =
     (
         syncAutoWeldSettings()
-        if not autoWeld or movedVertex <= 0 or not isValidNode ownerNode then #(0, 1.0e20)
-        else
-        (
-            local pointer = currentPoint()
-            local threshold = if distanceType == 1 then amax 6.0 (amin 14.0 weldDistance) else 10.0
-            local thresholdSq = threshold * threshold
-            local bestVertex = 0
-            local bestDistanceSq = thresholdSq + 0.0001
-            local vertexCount = polyOp.getNumVerts ownerNode.baseObject
-            local deadVerts = try (polyOp.getDeadVerts ownerNode.baseObject) catch (#{} )
-            local liveIds = for i = 1 to vertexCount where i != movedVertex and not deadVerts[i] collect i
-            local surfaceIds = MayaQuadDrawR1.surfaceLayerIds liveIds
-
-            gw.setTransform (matrix3 1)
-            for vertexIndex = 1 to vertexCount where surfaceIds[vertexIndex] do
-            (
-                local worldPoint = MayaQuadDrawR1.getWorldVertex ownerNode vertexIndex
-                if worldPoint != undefined do
-                (
-                    local screenPoint3 = gw.wTransPoint worldPoint
-                    if screenPoint3 != undefined do
-                    (
-                        local screenPoint = [screenPoint3.x as float, screenPoint3.y as float]
-                        local distanceSq = MayaQuadDrawR1.distanceSq2D pointer screenPoint
-                        if distanceSq <= bestDistanceSq do
-                        (
-                            bestDistanceSq = distanceSq
-                            bestVertex = vertexIndex
-                        )
-                    )
-                )
-            )
-            #(bestVertex, sqrt bestDistanceSq)
-        )
+        if not autoWeld or movedVertex <= 0 or not isValidNode ownerNode do return #(0,1.0e20)
+        local pointer = currentPoint()
+        local threshold = if distanceType == 1 then amax 6.0 (amin 14.0 weldDistance) else 10.0
+        local pick = globalVars.get #MQDNativeV16Pick
+        local picked = try (pick ownerNode MayaQuadDrawR1.targetNode pointer.x pointer.y threshold MayaQuadDrawR1.offset movedVertex) catch (undefined)
+        if picked == undefined then #(0,1.0e20) else picked
     ),
 
     fn weldUndoState =
@@ -1100,25 +1139,28 @@ struct MayaQuadDrawR6State
         moveStartLevel = lastFreeHoverLevel
         moveStartIndex = lastFreeHoverIndex
         moveStartVertex = if moveStartLevel == #vertex then moveStartIndex else 0
-        moveAffectedVerts = affectedVertsForMove moveStartLevel moveStartIndex
+        moveAffectedVerts = if moveStartLevel == #vertex then #{} else affectedVertsForMove moveStartLevel moveStartIndex
         moveMoveEvents = 0
         moveBeforeVerts = polyOp.getNumVerts ownerNode.baseObject
         moveBeforeEdges = polyOp.getNumEdges ownerNode.baseObject
         moveBeforeFaces = polyOp.getNumFaces ownerNode.baseObject
-        moveStartPosition = centerOfVerts moveAffectedVerts
+        moveStartPosition = if moveStartLevel == #vertex then MayaQuadDrawR1.getWorldVertex ownerNode moveStartVertex else centerOfVerts moveAffectedVerts
+        if moveStartPosition == undefined do (moveGestureActive=false; return false)
+        movePeakMs = 0
+        -- Do not draw a second, stationary highlight at the press origin
+        -- while Autodesk Move is already displaying the moving component.
+        MayaQuadDrawR1.hoverLevel = #none
+        MayaQuadDrawR3.shiftHeld = false
         MayaQuadDrawR3.clearCandidate ((moveLevelName moveStartLevel) + " drag routed to native Move")
         statusText = (moveLevelName moveStartLevel) + " move armed on " + (moveStartIndex as string)
-        appendLog (statusText + " start=" + (moveStartPosition as string) + " before=" + countsText())
         true
     ),
 
     fn finishMoveGesture nativeResult exceptionText =
     (
         local preWeldVerts = polyOp.getNumVerts ownerNode.baseObject
-        local preWeldEdges = polyOp.getNumEdges ownerNode.baseObject
-        local preWeldFaces = polyOp.getNumFaces ownerNode.baseObject
-        local endPosition = centerOfVerts moveAffectedVerts
-        local moveDistance = distance moveStartPosition endPosition
+        local endPosition = if moveStartLevel == #vertex then MayaQuadDrawR1.getWorldVertex ownerNode moveStartVertex else centerOfVerts moveAffectedVerts
+        local moveDistance = if endPosition == undefined then 0.0 else distance moveStartPosition endPosition
         local weldInfo = if moveStartLevel == #vertex and moveDistance > 0.00001 and preWeldVerts == moveBeforeVerts then tryAutoWeld moveStartVertex else #(false, 0, 1.0e20, false, "skipped")
         local welded = weldInfo[1]
         local afterVerts = polyOp.getNumVerts ownerNode.baseObject
@@ -1134,20 +1176,20 @@ struct MayaQuadDrawR6State
         )
 
         statusText = if welded then "Vertex move + Auto Weld committed" else if successValue then ("Native " + (moveLevelName moveStartLevel) + " move committed") else ((moveLevelName moveStartLevel) + " drag ended without movement")
+        lastMoveTimings = #(moveStartLevel, moveStartIndex, moveMoveEvents, moveBeginMs, movePeakMs)
         local line = statusText + " level=" + (moveStartLevel as string) + " index=" + (moveStartIndex as string)
         line += " moves=" + (moveMoveEvents as string) + " distance=" + (moveDistance as string) + " result=" + (nativeResult as string)
         line += " welded=" + (welded as string) + " target=" + (weldInfo[2] as string) + " screenDistance=" + (weldInfo[3] as string)
-        line += " topologyStable=" + (topologyStable as string) + " after=" + countsText() + " exception=" + exceptionText
+        line += " topologyStable=" + (topologyStable as string) + " exception=" + exceptionText
+        line += " firstMs=" + moveBeginMs as string + " peakMs=" + movePeakMs as string
         appendLog line
-        format "MQD R16: %\n" line
-
         moveGestureActive = false
         moveStartVertex = 0
         moveStartLevel = #none
         moveStartIndex = 0
         moveAffectedVerts = #{}
         moveMoveEvents = 0
-        redrawViews()
+        setNeedsRedraw()
         successValue
     ),
 
@@ -1199,13 +1241,12 @@ struct MayaQuadDrawR6State
         line += " deltas=V" + (vertDelta as string) + "/E" + (edgeDelta as string) + "/F" + (faceDelta as string)
         line += " after=" + countsText() + " exception=" + exceptionText
         appendLog line
-        format "MQD R16: %\n" line
 
         borderGestureActive = false
         borderLoopGesture = false
         borderStartEdge = 0
         borderMoveEvents = 0
-        redrawViews()
+        setNeedsRedraw()
         successValue
     ),
 
@@ -1220,305 +1261,176 @@ struct MayaQuadDrawR6State
         result
     ),
 
-    fn firstLiveFaceUsingComponent componentKind componentIndex =
+    fn relaxPointer atPress =
     (
-        local result = 0
-        local faceCount = try (polyOp.getNumFaces ownerNode.baseObject) catch (0)
-        local deadFaces = try (polyOp.getDeadFaces ownerNode.baseObject) catch (#{} )
-        for faceIndex = 1 to faceCount while result == 0 do
-        (
-            if not deadFaces[faceIndex] do
-            (
-                local components =
-                    if componentKind == #edge then
-                        (try (polyOp.getFaceEdges ownerNode.baseObject faceIndex) catch (#()))
-                    else
-                        (try (polyOp.getFaceVerts ownerNode.baseObject faceIndex) catch (#()))
-                local containsComponent =
-                    if isKindOf components BitArray then
-                        components[componentIndex]
-                    else
-                        ((findItem components componentIndex) > 0)
-                if containsComponent do result = faceIndex
-            )
-        )
-        result
-    ),
-
-    fn relaxSeedFaceForHover =
-    (
-        if lastFreeHoverIndex <= 0 then 0
-        else
-        (
-            case lastFreeHoverLevel of
-            (
-                #face: lastFreeHoverIndex
-                #interiorEdge:
-                (
-                    firstLiveFaceUsingComponent #edge lastFreeHoverIndex
-                )
-                #vertex:
-                (
-                    firstLiveFaceUsingComponent #vertex lastFreeHoverIndex
-                )
-                default: 0
-            )
-        )
+        local fnPointer = globalVars.get #MQDNativeRelaxPointer
+        local p = if fnPointer == undefined then undefined else fnPointer atPress
+        if p == undefined then (if atPress then lastFreePoint else currentPoint()) else p
     ),
 
     fn canArmRelax =
     (
-        local elapsed = timeStamp()-lastFreeTick
-        local p = currentPoint()
-        local dx = p.x-lastFreePoint.x
-        local dy = p.y-lastFreePoint.y
-        local distanceSq = dx*dx+dy*dy
-        (relaxSeedFaceForHover()) > 0 and
-        elapsed >= 0 and elapsed <= 10000 and distanceSq <= 6400.0
-    ),
-
-    fn hoverIsBoundaryVertex =
-    (
-        lastFreeHoverLevel == #vertex and lastFreeHoverIndex > 0 and
-        (try (MayaQuadDrawR3.vertexKind ownerNode lastFreeHoverIndex == #boundary) catch (true))
-    ),
-
-    fn canArmPainterRelax =
-    (
-        local elapsed = timeStamp()-lastFreeTick
-        local p = currentPoint()
-        local dx = p.x-lastFreePoint.x
-        local dy = p.y-lastFreePoint.y
-        local distanceSq = dx*dx+dy*dy
-        local internalHover = lastFreeHoverLevel == #face or lastFreeHoverLevel == #interiorEdge or
-            (lastFreeHoverLevel == #vertex and not hoverIsBoundaryVertex())
-        internalHover and lastFreeHoverIndex > 0 and elapsed >= 0 and elapsed <= 10000 and distanceSq <= 6400.0
-    ),
-
-    fn requestPainterHandoff =
-    (
-        if painterHandoffPending or painterSessionOwned then false
-        else if not canArmPainterRelax() then false
-        else
+        if lastFreeHoverIndex <= 0 do return false
+        case lastFreeHoverLevel of
         (
-            local scheduleFn = globalVars.get #MQDPainterIntegratedV16DScheduleActivation
-            if scheduleFn == undefined then false
-            else
-            (
-                painterHandoffPending = true
-                statusText = "Native Painter Relax handoff requested"
-                appendLog (statusText + " hover=" + (lastFreeHoverLevel as string) + ":" + (lastFreeHoverIndex as string))
-                try (scheduleFn()) catch
-                (
-                    painterHandoffPending = false
-                    appendLog ("Painter handoff exception=" + getCurrentException())
-                    false
-                )
-            )
+            #face: true
+            #interiorEdge: true
+            #vertex: (try (MayaQuadDrawR3.vertexKind ownerNode lastFreeHoverIndex == #internalBlocked) catch (false))
+            default: false
         )
     ),
 
-    fn activatePainterRelax =
+    fn fastRelaxHover p =
     (
-        -- The viewport recognizer already proved that Shift is over an internal
-        -- vertex, interior edge, or face before it scheduled this callback.
-        -- Consume that authorization here instead of sampling mouse.pos and the
-        -- keyboard again from the later Windows timer callback.  Those later
-        -- samples belong to a different input phase and used to reject every
-        -- valid red internal target before Painter could take ownership.
-        local authorizedInternalTarget = painterHandoffPending
-        painterHandoffPending = false
-        if not active or not authorizedInternalTarget then
-        (
-            appendLog ("Painter activation rejected active=" + (active as string) + " authorized=" + (authorizedInternalTarget as string))
-            false
-        )
-        else
-        (
-            appendLog ("Painter activation authorized from red internal target hover=" + (lastFreeHoverLevel as string) + ":" + (lastFreeHoverIndex as string))
-            local startFn = globalVars.get #MQDPainterIntegratedV16DStart
-            if startFn == undefined then false
-            else
-            (
-                local radiusValue = try (MayaQuadDrawUIState.relaxRadius as float) catch (20.0)
-                local focusValue = try (MayaQuadDrawUIState.relaxFocus as float) catch (50.0)
-                local strengthValue = try (MayaQuadDrawUIState.relaxStrength as float) catch (1.0)
-                local offsetValue = try (PolyToolsUI.PDOffset as float) catch (0.0)
-
-                painterHandoffInProgress = true
-                try (PBEndTrack()) catch()
-                local removeHookFn = globalVars.get #MQDNativeV15InputHookRemove
-                if removeHookFn != undefined do try (removeHookFn()) catch()
-                try (unregisterRedrawViewsCallback MayaQuadDrawR6_DrawCallback) catch()
-                try (MayaQuadDrawR3.onToolStop()) catch()
-                try (MayaQuadDrawR1.onToolStop()) catch()
-
-                local started = try (startFn ownerNode targetNode radiusValue focusValue strengthValue offsetValue) catch
-                (
-                    appendLog ("Painter start exception=" + getCurrentException())
-                    false
-                )
-                painterSessionOwned = started
-                painterHandoffInProgress = false
-                if started then
-                (
-                    statusText = "Native Painter Relax active; release Shift to return"
-                    appendLog (statusText + " radius=" + (radiusValue as string) + " focus=" + (focusValue as string) + " strength=" + (strengthValue as string))
-                )
-                else
-                (
-                    appendLog "Painter start failed; resuming tracker"
-                    resumeAfterPainter()
-                )
-                started
-            )
-        )
+        local query = globalVars.get #MQDRelaxHover
+        local threshold = if distanceType==1 then (amax 6.0 (amin 14.0 weldDistance)) else 10.0
+        local hit = try (query ownerNode targetNode p.x p.y threshold PolyToolsUI.PDOffset) catch (undefined)
+        if hit == undefined do return false
+        lastFreeHoverLevel = #(#vertex,#interiorEdge,#face)[hit.x as integer]
+        relaxHoverPoint = p
+        lastFreeHoverIndex = hit.y as integer
+        lastFreePoint = p
+        lastFreeTick = timeStamp()
+        -- The full preview is restored immediately on leaving the interior.
+        MayaQuadDrawR1.hoverLevel = #none
+        MayaQuadDrawR1.lastTick = 0
+        MayaQuadDrawR3.shiftHeld = false
+        MayaQuadDrawR3.candidateValid = false
+        local hint = globalVars.get #MQDNativeV15SetMoveHint
+        hint false
+        true
     ),
 
-    fn resumeAfterPainter =
+    fn previewShiftAt p =
     (
-        if not active then false
-        else
-        (
-            local committedFn = globalVars.get #MQDPainterIntegratedV16DCommittedStrokes
-            local exitFn = globalVars.get #MQDPainterIntegratedV16DExitRequested
-            local committed = try (committedFn()) catch (0)
-            painterExitRequested = try (exitFn()) catch (false)
-            if committed > 0 do relaxStrokeCommits += committed
-            painterHandoffPending = false
-            painterHandoffInProgress = false
-            painterSessionOwned = false
-
-            if painterExitRequested then
-            (
-                statusText = "Painter RMB exit requested; MQD stopped"
-                appendLog statusText
-                stopManual()
-                false
-            )
-            else
-            (
-                try (PolyToolsUI.PDDrawtype = 2) catch()
-                try (PolyToolsUI.PDAutoWeld = true) catch()
-                try (PBo_Pickobject = targetNode) catch()
-                select ownerNode
-                max modify mode
-                try (subObjectLevel = 1) catch()
-                try (MayaQuadDrawR1.prepare()) catch()
-                MayaQuadDrawR1.onToolStart()
-                MayaQuadDrawR3.onToolStart()
-                try (unregisterRedrawViewsCallback MayaQuadDrawR6_DrawCallback) catch()
-                registerRedrawViewsCallback MayaQuadDrawR6_DrawCallback
-
-                local setDelegatesFn = globalVars.get #MQDNativeV15SetDelegates
-                local resetFn = globalVars.get #MQDNativeV15TrackReset
-                if setDelegatesFn != undefined do try (setDelegatesFn MayaQuadDrawR6_BuildDelegate MayaQuadDrawR6_MoveDelegate MayaQuadDrawR6_BorderDelegate MayaQuadDrawR6_OptimizerDelegate) catch()
-                local hookReady = if resetFn != undefined then (try (resetFn()) catch (false)) else false
-                if hookReady then
-                (
-                    PBStartTrack (globalVars.get #MQDNativeV15TrackPrimitive)
-                    statusText = "Returned from native Painter Relax"
-                    appendLog (statusText + " committed=" + (committed as string))
-                    completeRedraw()
-                    true
-                )
-                else
-                (
-                    statusText = "Could not restore MQD viewport tracker"
-                    appendLog statusText
-                    false
-                )
-            )
-        )
-    ),
-
-    fn beginRelaxGesture =
-    (
-        local seedFace = relaxSeedFaceForHover()
-        if seedFace <= 0 then false
-        else
-        (
-            local radiusValue = try (MayaQuadDrawUIState.relaxRadius) catch (20.0)
-            local focusValue = try (MayaQuadDrawUIState.relaxFocus) catch (50.0)
-            local strengthValue = try (MayaQuadDrawUIState.relaxStrength) catch (1.0)
-            local offsetValue = try (PolyToolsUI.PDOffset) catch (0.0)
-            local beginFn = globalVars.get #MQDInternalRelaxV20Begin
-            local began = false
-            if beginFn != undefined do try (began = beginFn ownerNode targetNode radiusValue focusValue strengthValue offsetValue) catch (appendLog ("Relax begin exception=" + getCurrentException()))
-            if began do
-            (
-                relaxGestureActive = true
-                relaxReleasePending = true
-                relaxStartFace = seedFace
-                relaxMoveEvents = 0
-                relaxChangedSteps = 0
-                MayaQuadDrawR3.clearCandidate "Internal component drag routed to native Relax"
-                statusText = "SDK Paint Deform buffered Relax armed from " + (lastFreeHoverLevel as string) + " on seed face " + (relaxStartFace as string)
-                appendLog statusText
-            )
-            began
-        )
+        if p.x < 0 or p.y < 0 or p.x >= gw.getWinSizeX() or p.y >= gw.getWinSizeY() do return false
+        if fastRelaxHover p then setNeedsRedraw()
+        else refreshRecognition true false false recordFree:true atPoint:p
+        true
     ),
 
     fn physicalShiftDown =
     (
         local shiftFn = globalVars.get #MQDNativeV15ShiftDown
-        if shiftFn == undefined then true else (try (shiftFn()) catch (true))
+        shiftFn != undefined and (try (shiftFn()) catch (false))
+    ),
+
+    fn feedRelax p =
+    (
+        if not relaxGestureActive do return false
+        if relaxLastPoint != undefined and p == relaxLastPoint do return false
+        relaxLastPoint = p
+        relaxHoverPoint = p
+        relaxMoveEvents += 1
+        local stepFn = globalVars.get #MQDRelaxStep
+        local changed = false
+        try (changed = stepFn p.x p.y) catch
+        (
+            appendLog ("Relax step exception=" + getCurrentException())
+            finishRelaxGesture true "step failure"
+        )
+        if changed do relaxChangedSteps += 1
+        -- Moving the outline also needs a frame when no dab changed geometry.
+        -- Let Max coalesce motion and release instead of blocking for a present.
+        if relaxGestureActive do setNeedsRedraw()
+        changed
+    ),
+
+    fn beginRelaxGesture press:undefined =
+    (
+        if not canArmRelax() do return false
+        local beginFn = globalVars.get #MQDRelaxBegin
+        local startPoint = if press == undefined then relaxPointer true else press
+        local offsetValue = try (PolyToolsUI.PDOffset) catch (0.0)
+        local settings = MayaQuadDrawUIState
+        local began = try (beginFn ownerNode targetNode settings.relaxRadius settings.relaxFocus settings.relaxStrength offsetValue) catch (false)
+        if not began do
+        (
+            lastRelaxReport = "Relax unavailable or zero strength"
+            return false
+        )
+        relaxGestureActive = true
+        relaxReleasePending = true
+        relaxLastPoint = undefined
+        relaxMoveEvents = 0
+        relaxChangedSteps = 0
+        MayaQuadDrawR3.shiftHeld = false
+        MayaQuadDrawR3.candidateValid = false
+        MayaQuadDrawR1.hoverLevel = #none
+        feedRelax startPoint
+        true
     ),
 
     fn performRelaxStep =
     (
         if not relaxGestureActive then false
-        else if not physicalShiftDown() then
-        (
-            finishRelaxGesture false "Shift released"
-            false
-        )
-        else
-        (
-            relaxMoveEvents += 1
-            local stepFn = globalVars.get #MQDInternalRelaxV20Step
-            local changed = false
-            if stepFn != undefined do
-            (
-                try
-                (
-                    local nativePoint = currentPoint()
-                    changed = stepFn nativePoint.x nativePoint.y
-                )
-                catch (appendLog ("Relax step exception=" + getCurrentException()))
-            )
-            if changed do relaxChangedSteps += 1
-            changed
-        )
+        else if not physicalShiftDown() then finishRelaxGesture false "Shift released"
+        else feedRelax (relaxPointer false)
     ),
 
     fn finishRelaxGesture cancelValue reasonText =
     (
-        if not relaxGestureActive then false
-        else
+        if not relaxGestureActive do return false
+        relaxGestureActive = false
+        local endFn = globalVars.get (if cancelValue then #MQDRelaxCancel else #MQDRelaxEnd)
+        local nativeResult = try (endFn()) catch (false)
+        local committed = not cancelValue and nativeResult
+        if committed do relaxStrokeCommits += 1
+        local stats = globalVars.get #MQDRelaxStatus
+        statusText = if cancelValue then "Relax cancelled" else if committed then "Relax committed" else "Relax unchanged"
+        -- Keep diagnostics in memory while brushing. Only write on tool exit.
+        try (lastRelaxReport = statusText + " reason=" + reasonText + " " + stats()) catch()
+        relaxLastPoint = undefined
+        -- Defer the full Shift candidate/hover scan to the next hover. The
+        -- next press can still resolve its own hit without an intervening move.
+        lastFreeHoverLevel = #none
+        lastFreeHoverIndex = 0
+        lastFreeTick = 0
+        MayaQuadDrawR1.lastTick = 0
+        if cancelValue or not physicalShiftDown() do relaxHoverPoint = undefined
+        setNeedsRedraw()
+        committed
+    ),
+
+    fn tryEarlyRelax press p =
+    (
+        if press == undefined or p == undefined or distance press p < 1.0 do return false
+        if MayaQuadDrawR3.candidateValid or borderGestureActive or relaxReleasePending do return false
+        if not (fastRelaxHover press) or not (canArmRelax()) do return false
+        relaxReleasePending = true
+        if beginRelaxGesture press:press do feedRelax p
+        true
+    ),
+
+    fn releaseRelax =
+    (
+        if relaxGestureActive do
         (
-            local endSymbol = if cancelValue then #MQDInternalRelaxV20Cancel else #MQDInternalRelaxV20End
-            local endFn = globalVars.get endSymbol
-            local nativeResult = false
-            if endFn != undefined do try (nativeResult = endFn()) catch (appendLog ("Relax finish exception=" + getCurrentException()))
-            local successValue = not cancelValue and relaxChangedSteps > 0
-            if successValue do relaxStrokeCommits += 1
-            statusText = if cancelValue then "SDK Paint Deform Relax cancelled" else if successValue then "SDK Paint Deform buffered Relax committed" else "SDK Paint Deform Relax ended without movement"
-            appendLog (statusText + " face=" + (relaxStartFace as string) + " moves=" + (relaxMoveEvents as string) + " changedSteps=" + (relaxChangedSteps as string) + " reason=" + reasonText + " native=" + (nativeResult as string))
-            relaxGestureActive = false
-            relaxStartFace = 0
-            relaxMoveEvents = 0
-            relaxChangedSteps = 0
-            update ownerNode
-            redrawViews()
-            successValue
+            if physicalShiftDown() do feedRelax (relaxPointer false)
+            finishRelaxGesture false "mouse release"
         )
+        -- Shift-up may already have ended the stroke. Consume LMB-up as well,
+        -- including when the pointer never crossed the regular drag threshold.
+        relaxReleasePending = false
+        #continue
     ),
 
     fn handleBuild eventValue shiftValue ctrlValue altValue =
     (
         if not (canDispatch eventValue) do return #continue
+        if eventValue == #mousePoint and relaxReleasePending do return releaseRelax()
+        if eventValue == #mouseMove do
+        (
+            if relaxGestureActive then performRelaxStep()
+            else if not relaxReleasePending and shiftValue and not ctrlValue and not altValue and physicalShiftDown() do
+            (
+                -- The input bridge sends pre-threshold motion here. Only a
+                -- captured Shift press can start early, never a stale hover.
+                local pointer = globalVars.get #MQDNativeRelaxPointer
+                if pointer != undefined do tryEarlyRelax (pointer true) (pointer false)
+            )
+            return #continue
+        )
         if swiftLoopPreviewActive and not (isSwiftLoopChord shiftValue ctrlValue altValue) do
             gentleSwiftLoopHandoff ("Build route shift=" + (shiftValue as string) + " ctrl=" + (ctrlValue as string) + " alt=" + (altValue as string))
         if not (isSwiftLoopChord shiftValue ctrlValue altValue) do swiftLoopSessionArmed = false
@@ -1539,24 +1451,27 @@ struct MayaQuadDrawR6State
         )
         else if eventValue == #mousePoint then
         (
-            refreshRecognition shiftValue ctrlValue altValue preservePreview:(shiftValue and not ctrlValue and not altValue)
             local modifiersClear = not ctrlValue and not altValue
+            if shiftValue and modifiersClear do
+            (
+                local pressFn = globalVars.get #MQDNativeV16PressPoint
+                local pointValue = pressFn true
+                if pointValue == undefined do pointValue = currentPoint()
+                directFaceCommit clickPoint:pointValue resolveAtPress:true
+                return #continue
+            )
+            refreshRecognition shiftValue ctrlValue altValue
             local canContextDelete = not shiftValue and ctrlValue and altValue
             canContextDelete = canContextDelete and (MayaQuadDrawR1.hoverLevel == #vertex or MayaQuadDrawR1.hoverLevel == #boundaryEdge or MayaQuadDrawR1.hoverLevel == #interiorEdge or MayaQuadDrawR1.hoverLevel == #face)
-            local canCommitFace = shiftValue and modifiersClear
-            canCommitFace = canCommitFace and (MayaQuadDrawR1.hoverLevel == #surfaceBlank or MayaQuadDrawR1.hoverLevel == #vertex or MayaQuadDrawR1.hoverLevel == #boundaryEdge)
-            canCommitFace = canCommitFace and MayaQuadDrawR3.candidateValid
             local canCreatePoint = not shiftValue and modifiersClear and (hoverAllowsNativePointBuild MayaQuadDrawR1.hoverLevel)
             local delegateResult = #continue
 
             if canContextDelete then contextDeleteHovered()
-            else if canCommitFace then directFaceCommit()
             else if canCreatePoint then delegateResult = nativePointCommit eventValue shiftValue ctrlValue altValue
             else
             (
                 statusText = "Click blocked: " + (MayaQuadDrawR1.hoverLevel as string)
                 appendLog (statusText + " shift=" + (shiftValue as string) + " candidate=" + (MayaQuadDrawR3.candidateValid as string))
-                if shiftValue and modifiersClear do MayaQuadDrawR3.clearCandidate "Shift click did not validate the displayed preview"
             )
             delegateResult
         )
@@ -1590,6 +1505,7 @@ struct MayaQuadDrawR6State
         )
         else if eventValue == #mouseMove then
         (
+            local moveTick = timeStamp()
             if not moveGestureActive and not shiftValue and not ctrlValue and not altValue and canArmMove() do beginMoveGesture()
             if moveGestureActive then
             (
@@ -1601,6 +1517,9 @@ struct MayaQuadDrawR6State
                     appendLog ("Move mouseMove exception=" + getCurrentException())
                     nativeResult = #continue
                 )
+                local elapsed = timeStamp()-moveTick
+                if moveMoveEvents == 1 do moveBeginMs = elapsed
+                if elapsed > movePeakMs do movePeakMs = elapsed
                 nativeResult
             )
             else
@@ -1671,7 +1590,8 @@ struct MayaQuadDrawR6State
         )
         else if eventValue == #freeMove then
         (
-            refreshRecognition shiftValue ctrlValue altValue recordFree:true
+            if shiftValue and not ctrlValue and not altValue then previewShiftAt (currentPoint())
+            else refreshRecognition shiftValue ctrlValue altValue recordFree:true
             if MayaQuadDrawR1.hoverLevel == #boundaryEdge then
                 try (PolyBPolyDrawBorder eventValue shiftValue ctrlValue altValue) catch (#continue)
             else #continue
@@ -1685,12 +1605,24 @@ struct MayaQuadDrawR6State
             )
             else
             (
-            if not borderGestureActive and shiftValue and not altValue and physicalShiftDown() do
+            if not borderGestureActive and not relaxReleasePending and shiftValue and not altValue and physicalShiftDown() do
             (
-                if canArmBorder() then beginBorderGesture ctrlValue
-                else if not ctrlValue and canArmPainterRelax() do
+                local press = relaxPointer true
+                if ctrlValue or not (fastRelaxHover press) do
                 (
+                    relaxHoverPoint = undefined
+                    MayaQuadDrawR1.updateHover press true ctrlValue false false force:true
+                    lastFreeHoverLevel = MayaQuadDrawR1.hoverLevel
+                    lastFreeHoverIndex = MayaQuadDrawR1.hoverIndex
+                    lastFreePoint = press
+                    lastFreeTick = timeStamp()
+                )
+                if canArmBorder() then beginBorderGesture ctrlValue
+                else if not ctrlValue and canArmRelax() do
+                (
+                    relaxReleasePending = true
                     if beginRelaxGesture() do performRelaxStep()
+                    return #continue
                 )
             )
             if borderGestureActive then
@@ -1714,22 +1646,7 @@ struct MayaQuadDrawR6State
         )
         else if eventValue == #mousePoint then
         (
-            if relaxGestureActive then
-            (
-                finishRelaxGesture false "mouse release"
-                relaxReleasePending = false
-                refreshRecognition shiftValue ctrlValue altValue recordFree:true
-                #continue
-            )
-            else if relaxReleasePending then
-            (
-                -- Shift may be released before LMB.  The physical-key check
-                -- already ended Relax; consume the later mouse release so it
-                -- cannot be reinterpreted as a face-build click.
-                relaxReleasePending = false
-                refreshRecognition shiftValue ctrlValue altValue recordFree:true
-                #continue
-            )
+            if relaxReleasePending then releaseRelax()
             else if borderGestureActive then
             (
                 local nativeResult = #continue
@@ -1830,7 +1747,7 @@ struct MayaQuadDrawR6State
     fn completeExit reasonText endNativeTrack:true restoreContext:true =
     (
         if exitInProgress do return false
-        local ownedSession = active or trackerExpected or launchStateCaptured or painterSessionOwned
+        local ownedSession = active or trackerExpected or launchStateCaptured
         if not ownedSession do return lastExitSucceeded
         exitInProgress = true
         lastExitErrors = #()
@@ -1847,6 +1764,7 @@ struct MayaQuadDrawR6State
         trackerExpected = false
         try (removeSessionCallbacks()) catch (recordExitError "session callbacks" (getCurrentException()))
         if relaxGestureActive do try (finishRelaxGesture true reasonText) catch (recordExitError "finishRelaxGesture" (getCurrentException()))
+        if lastRelaxReport != "" do appendLog lastRelaxReport
         local beforeExitCounts = countsText()
         borderGestureActive = false
         borderLoopGesture = false
@@ -1860,23 +1778,22 @@ struct MayaQuadDrawR6State
         swiftLoopPreviewActive = false
         relaxGestureActive = false
         relaxReleasePending = false
-        painterHandoffPending = false
-        painterHandoffInProgress = false
-        painterSessionOwned = false
-        painterExitRequested = false
+        relaxLastPoint = undefined
 
         try (unregisterRedrawViewsCallback MayaQuadDrawR6_DrawCallback) catch (recordExitError "redraw callback" (getCurrentException()))
         try (MayaQuadDrawR3.onToolStop refresh:false) catch (recordExitError "candidate stop" (getCurrentException()))
         try (MayaQuadDrawR1.onToolStop refresh:false) catch (recordExitError "recognizer stop" (getCurrentException()))
 
-        local cancelRelaxFn = globalVars.get #MQDInternalRelaxV20Cancel
+        local cancelRelaxFn = globalVars.get #MQDRelaxCancel
         if cancelRelaxFn != undefined do try (cancelRelaxFn()) catch (recordExitError "native Relax stop" (getCurrentException()))
 
         if shouldEndNative do
         (
             try
             (
-                if restoreOwnedContext and PolyToolsUI.PDTool == 1 then PolyBoost.ToolToggle 1 1 false else PBEndTrack()
+                -- MQD owns the one PBStartTrack below. Do not run a second
+                -- tool's shutdown (or restore another tool's vertex ticks).
+                PBEndTrack()
             )
             catch
             (
@@ -1925,23 +1842,14 @@ struct MayaQuadDrawR6State
         lastExitSucceeded = localStateStopped and nativeStopped and lastExitErrors.count == 0
         exitInProgress = false
         appendLog ("exit.result=" + (lastExitSucceeded as string) + " errors=" + (lastExitErrors.count as string))
-        try (completeRedraw()) catch()
+        try (setNeedsRedraw()) catch()
+        flushSessionNotes()
         lastExitSucceeded
     ),
 
     fn abortSession eventValue shiftValue ctrlValue altValue =
     (
-        if painterHandoffInProgress then
-        (
-            borderGestureActive = false
-            borderLoopGesture = false
-            moveGestureActive = false
-            swiftLoopSessionArmed = false
-            swiftLoopPreviewActive = false
-            appendLog "Tracker abort consumed by native Painter handoff"
-            true
-        )
-        else if not active then false
+        if not active then false
         else
         (
             appendLog ("abort points=" + (pointCommits as string) + " moves=" + (moveCommits as string) + " relax=" + (relaxStrokeCommits as string) + " directFaces=" + (directFaceCommits as string) + " triangleFills=" + (triangleFillCommits as string) + " extensions=" + (borderCommits as string) + " loopExtensions=" + (loopExtensionCommits as string) + " swiftLoops=" + (swiftLoopCommits as string) + " deletesV/E/F=" + (vertexDeleteCommits as string) + "/" + (edgeDeleteCommits as string) + "/" + (faceDeleteCommits as string) + " " + countsText())
@@ -1953,11 +1861,36 @@ struct MayaQuadDrawR6State
 
     fn drawHud =
     (
+        if active and relaxHoverPoint != undefined and physicalShiftDown() do
+        (
+            local p = [relaxHoverPoint.x,relaxHoverPoint.y,0]
+            local r = MayaQuadDrawUIState.relaxRadius
+            gw.setColor #line (color 100 235 214)
+            gw.wPolyline (for unitPoint in relaxRing collect (p+unitPoint*r)) true
+            gw.enlargeUpdateRect #whole
+        )
         -- This callback is intentionally text-free.  It also closes the
         -- wrapper when another Max command has already ended PBStartTrack
         -- without sending a mouseAbort delegate back to Core.
-        if active and trackerExpected and not painterHandoffPending and not painterHandoffInProgress and not painterSessionOwned do
+        if active and trackerExpected do
         (
+            -- Reattach while idle after Max changes the active viewport HWND.
+            local viewId = viewport.activeViewport
+            if viewId != lastInputView and not (moveGestureActive or borderGestureActive or relaxGestureActive or relaxReleasePending) do
+            (
+                local ready = globalVars.get #MQDNativeV16ViewportReady
+                if (try (ready()) catch (false)) do
+                (
+                    lastInputView = viewId
+                    lastFreeHoverLevel = #none
+                    lastFreeHoverIndex = 0
+                    lastFreeTick = 0
+                    relaxHoverPoint = undefined
+                    MayaQuadDrawR1.resetHover #none false
+                    MayaQuadDrawR3.invalidateCaches "Drawing viewport changed"
+                    MayaQuadDrawR3.shiftHeld = false
+                )
+            )
             local trackerStillActive = try (PBTrackGetToolActive()) catch (true)
             if not trackerStillActive do
             (
@@ -1988,19 +1921,12 @@ struct MayaQuadDrawR6State
             messageBox "The MQD input bridge is missing. Reinstall the package." title:"MQD"
             false
         )
-        else if not doesFileExist internalRelaxPluginPath then
-        (
-            messageBox "The MQD Relax module is missing. Reinstall the package." title:"MQD"
-            false
-        )
         else
         (
             initializeLog()
             local v16AlreadyRegistered = try ((globalVars.get #MQDNativeV16BridgeVersion) != undefined) catch (false)
             local legacyV15Registered = try ((globalVars.get #MQDNativeV15BridgeVersion) != undefined) catch (false)
-            local internalRelaxAlreadyRegistered = try ((globalVars.get #MQDInternalRelaxV20Version) != undefined) catch (false)
             local loadResult = if v16AlreadyRegistered then true else if legacyV15Registered then false else (loadDllsFromDir (getFilenamePath pluginPath) (filenameFromPath pluginPath) forceLoad:true)
-            local internalRelaxLoadResult = if internalRelaxAlreadyRegistered then true else (loadDllsFromDir (getFilenamePath internalRelaxPluginPath) (filenameFromPath internalRelaxPluginPath) forceLoad:true)
             local v16VersionFn = try (globalVars.get #MQDNativeV16BridgeVersion) catch (undefined)
             local surfaceHitFn = try (globalVars.get #MQDNativeV16SurfaceHit) catch (undefined)
             local visibilityFilterFn = try (globalVars.get #MQDNativeV16FilterVisibleCandidateIds) catch (undefined)
@@ -2019,28 +1945,28 @@ struct MayaQuadDrawR6State
             local removeHookFn = try (globalVars.get #MQDNativeV15InputHookRemove) catch (undefined)
             local setMoveHintFn = try (globalVars.get #MQDNativeV15SetMoveHint) catch (undefined)
             local shiftDownFn = try (globalVars.get #MQDNativeV15ShiftDown) catch (undefined)
-            local internalRelaxVersionFn = try (globalVars.get #MQDInternalRelaxV20Version) catch (undefined)
-            local relaxBeginFn = try (globalVars.get #MQDInternalRelaxV20Begin) catch (undefined)
-            local relaxStepFn = try (globalVars.get #MQDInternalRelaxV20Step) catch (undefined)
-            local relaxEndFn = try (globalVars.get #MQDInternalRelaxV20End) catch (undefined)
-            local relaxCancelFn = try (globalVars.get #MQDInternalRelaxV20Cancel) catch (undefined)
-            local relaxStatusFn = try (globalVars.get #MQDInternalRelaxV20Status) catch (undefined)
+            local relaxPointerFn = try (globalVars.get #MQDNativeRelaxPointer) catch (undefined)
+            local relaxBeginFn = try (globalVars.get #MQDRelaxBegin) catch (undefined)
+            local relaxStepFn = try (globalVars.get #MQDRelaxStep) catch (undefined)
+            local relaxEndFn = try (globalVars.get #MQDRelaxEnd) catch (undefined)
+            local relaxCancelFn = try (globalVars.get #MQDRelaxCancel) catch (undefined)
+            local relaxStatusFn = try (globalVars.get #MQDRelaxStatus) catch (undefined)
             local registrationReady = v16VersionFn != undefined and surfaceHitFn != undefined and visibilityFilterFn != undefined and invalidateVisibilityFn != undefined
             registrationReady = registrationReady and surfaceIdsFn != undefined and safeCreateFn != undefined and stepBuildIdsFn != undefined and prepareFaceFn != undefined
             registrationReady = registrationReady and strictCommitFn != undefined and stepBuildSourceFn != undefined
             registrationReady = registrationReady and versionFn != undefined and setDelegatesFn != undefined and trackFn != undefined and countFn != undefined and resetFn != undefined and removeHookFn != undefined and setMoveHintFn != undefined and shiftDownFn != undefined
-            registrationReady = registrationReady and internalRelaxVersionFn != undefined and relaxBeginFn != undefined and relaxStepFn != undefined and relaxEndFn != undefined and relaxCancelFn != undefined and relaxStatusFn != undefined
+            registrationReady = registrationReady and relaxPointerFn != undefined and relaxBeginFn != undefined and relaxStepFn != undefined and relaxEndFn != undefined and relaxCancelFn != undefined and relaxStatusFn != undefined
             -- A session with old loaded DLLs must not mix evaluated-mesh and
             -- base-object adapters. Restart is required to activate new DLLs.
-            registrationReady = registrationReady and (try (v16VersionFn() == "0.17.9-max2024-v16-settings-tab") catch (false))
-            registrationReady = registrationReady and (try (internalRelaxVersionFn() == "0.20.1-max2024-sdk-paint-deform-base-object") catch (false))
+            registrationReady = registrationReady and (try (v16VersionFn() == "0.17.15-max2024-v16-interaction" and (globalVars.get #MQDRelaxHover) != undefined) catch (false))
+            for entry in #(#MQDNativeV16Pick,#MQDNativeV16PreviewData,#MQDNativeV16HoleTriples,#MQDNativeV16QuadHole,#MQDNativeV16CheckSides,#MQDNativeV16DrawPreviewPoints,#MQDNativeV16ViewportReady,#MQDNativeV16PressPoint,#MQDNativeV16ClaimMove) do
+                registrationReady = registrationReady and (try ((globalVars.get entry) != undefined) catch (false))
 
             appendLog ("plugin.load=" + (loadResult as string))
-            appendLog ("internalRelax.plugin.load=" + (internalRelaxLoadResult as string))
-            appendLog ("plugin.reused=" + (v16AlreadyRegistered as string) + " legacyV15.present=" + (legacyV15Registered as string) + " internalRelax.reused=" + (internalRelaxAlreadyRegistered as string))
+            appendLog ("bridge.reused=" + (v16AlreadyRegistered as string))
             appendLog ("registry.v16 version=" + (v16VersionFn as string) + " surface=" + (surfaceHitFn as string) + " visibility=" + (visibilityFilterFn as string) + " invalidate=" + (invalidateVisibilityFn as string))
             appendLog ("registry.v15.compat version=" + (versionFn as string) + " set=" + (setDelegatesFn as string) + " track=" + (trackFn as string) + " count=" + (countFn as string) + " reset=" + (resetFn as string) + " remove=" + (removeHookFn as string) + " moveHint=" + (setMoveHintFn as string))
-            appendLog ("registry.v20 nativeStrokeRelax=" + (relaxStepFn as string) + " status=" + (relaxStatusFn as string))
+            appendLog ("registry.v21 nativeStrokeRelax=" + (relaxStepFn as string) + " status=" + (relaxStatusFn as string))
 
             if not registrationReady then
             (
@@ -2055,9 +1981,7 @@ struct MayaQuadDrawR6State
             (
             captureLaunchState()
             local versionText = v16VersionFn()
-            local internalRelaxVersionText = internalRelaxVersionFn()
             appendLog ("plugin.version=" + versionText)
-            appendLog ("internalRelax.plugin.version=" + internalRelaxVersionText)
             try (invalidateVisibilityFn()) catch (appendLog ("visibility.cache.invalidate.exception=" + getCurrentException()))
 
             try (if PBTrackGetToolActive() do PBEndTrack()) catch()
@@ -2071,12 +1995,20 @@ struct MayaQuadDrawR6State
             -- redundant select/rebuild of the same modifier-panel UI.
             if getCommandPanelTaskMode() != #modify do max modify mode
             if modPanel.getCurrentObject() != ownerNode.baseObject do modPanel.setCurrentObject ownerNode.baseObject node:ownerNode
-            try (if subObjectLevel != 0 do subObjectLevel = 0) catch()
+            -- An ordinary Editable Poly entered at object level can stay
+            -- there. A stack needs Max's vertex-level control cage. Preserve
+            -- an existing vertex-level edit without toggling through level 0.
+            drawingLevel = if ownerNode.modifiers.count == 0 and subObjectLevel == 0 then 0 else 1
             if ownerNode.modifiers.count > 0 and not showEndResult do showEndResult = true
-            try (PolyBoost.PolyDrawStart 1) catch (appendLog ("official.start.exception=" + getCurrentException()))
-            try (PBEndTrack()) catch()
-            try (PolyBDrawNodeInit targetNode) catch (appendLog ("surface.reinit.exception=" + getCurrentException()))
-            try (subObjectLevel = 1) catch()
+            -- PolyDrawStart 1 would start Autodesk Build and initialize the
+            -- same surface twice. Bind it once for the shared input tracker.
+            local readySurface = try (PolyBDrawNodeInit targetNode; true) catch (false)
+            if subObjectLevel != drawingLevel do try (subObjectLevel = drawingLevel) catch()
+            if not readySurface or subObjectLevel != drawingLevel do
+            (
+                completeExit "Drawing context unavailable" endNativeTrack:false
+                return false
+            )
             -- At vertex level Max draws the editable control cage itself.
             -- Node-level ticks would additionally mark the subdivided output.
             try (ownerNode.vertexTicks = (ownerNode.modifiers.count == 0)) catch()
@@ -2096,6 +2028,7 @@ struct MayaQuadDrawR6State
                 faceMoveCommits = 0
                 autoWeldCommits = 0
                 lastWeldTarget = 0
+                lastMoveTimings = #()
                 syncAutoWeldSettings()
                 recoveredPointClicks = 0
                 recoveredFaceClicks = 0
@@ -2112,14 +2045,12 @@ struct MayaQuadDrawR6State
                 faceDeleteCommits = 0
                 relaxGestureActive = false
                 relaxReleasePending = false
-                painterHandoffPending = false
-                painterHandoffInProgress = false
-                painterSessionOwned = false
-                painterExitRequested = false
-                relaxStartFace = 0
+                relaxLastPoint = undefined
                 relaxMoveEvents = 0
                 relaxChangedSteps = 0
                 relaxStrokeCommits = 0
+                lastRelaxReport = ""
+                relaxHoverPoint = undefined
                 moveGestureActive = false
                 moveStartVertex = 0
                 moveStartLevel = #none
@@ -2131,6 +2062,7 @@ struct MayaQuadDrawR6State
                 trackerExpected = false
                 lastFreeHoverLevel = #none
                 lastFreeHoverIndex = 0
+                lastInputView = viewport.activeViewport
                 statusText = "Ready"
                 MayaQuadDrawR1.onToolStart refresh:false
                 MayaQuadDrawR3.onToolStart refresh:false
@@ -2148,7 +2080,12 @@ struct MayaQuadDrawR6State
                 )
                 active = true
                 appendLog ("started delegates=" + (delegatesReady as string) + " " + countsText())
-                PBStartTrack trackFn
+                local started = try (PBStartTrack trackFn; PBTrackGetToolActive()) catch (false)
+                if not started do
+                (
+                    completeExit "Tracking unavailable" endNativeTrack:true
+                    return false
+                )
                 trackerExpected = true
                 sessionBaseObject = ownerNode.baseObject
                 local beginSessionFn = globalVars.get #MQDNativeV16SessionBegin
@@ -2168,8 +2105,7 @@ struct MayaQuadDrawR6State
                 )
                 appendLog ("tracker.active=" + (PBTrackGetToolActive() as string))
                 -- Settings are opened explicitly through the MQD Settings action.
-                completeRedraw()
-                    format "MQD 1.1.0 is active. Tab toggles settings in the drawing viewport.\n"
+                setNeedsRedraw()
                 true
             )
             )
@@ -2219,18 +2155,6 @@ fn MayaQuadDrawR6_OptimizerDelegate eventValue shiftValue ctrlValue altValue =
     else #continue
 )
 
-fn MayaQuadDrawR16_PainterActivate =
-(
-    global MayaQuadDrawR6
-    if MayaQuadDrawR6 != undefined do MayaQuadDrawR6.activatePainterRelax()
-)
-
-fn MayaQuadDrawR16_PainterResume =
-(
-    global MayaQuadDrawR6
-    if MayaQuadDrawR6 != undefined do MayaQuadDrawR6.resumeAfterPainter()
-)
-
 fn MayaQuadDrawR6_Start =
 (
     global MayaQuadDrawR6
@@ -2243,6 +2167,6 @@ fn MayaQuadDrawR6_Stop =
     if MayaQuadDrawR6 != undefined then MayaQuadDrawR6.stopManual() else true
 )
 
-format "MQD 1.1.0 runtime loaded. Run MayaQuadDrawR6_Start().\n"
+format "MQD 1.2.0 runtime loaded. Run MayaQuadDrawR6_Start().\n"
 
 

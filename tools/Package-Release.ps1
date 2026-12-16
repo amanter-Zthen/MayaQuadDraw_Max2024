@@ -11,12 +11,12 @@ if((Test-Path -LiteralPath $archivePath) -or (Test-Path -LiteralPath $checksumPa
 $files=@('VERSION','LICENSE','LICENSE.zh-CN.txt','README.md','README.en.md','CONTRIBUTING.md','CHANGELOG.md','THIRD_PARTY_NOTICES.md','mzp.run','Install_MayaQuadDraw_Max2024.ms','Uninstall_MayaQuadDraw_Max2024.ms','macro/MayaQuadDraw_Max2024.mcr','startup/MayaQuadDraw_Max2024_Startup.ms','docs/INSTALL.md','docs/BUILD.md','docs/TESTING.md','docs/FAQ.md')
 $files += @('docs/WORKFLOW_COMPARISON.md','docs/images/quad-preview.png','docs/images/triangle-hole-before.png','docs/images/triangle-hole-after.png')
 $files += 'docs/images/v1.1.0-opensubdiv.png'
-foreach($folder in @('runtime','plugins')) {
-    $allowed=if($folder -eq 'runtime'){@('.ms')}else{@('.dlx')}
-    foreach($file in Get-ChildItem -LiteralPath (Join-Path $repo ('payload/MayaQuadDraw_Max2024/'+$folder)) -File | Where-Object {$_.Extension -in $allowed}) {
-        $files += 'payload/MayaQuadDraw_Max2024/'+$folder+'/'+$file.Name
-    }
-}
+$files += @(
+    'payload/MayaQuadDraw_Max2024/runtime/MayaQuadDraw_Core.ms',
+    'payload/MayaQuadDraw_Max2024/runtime/MayaQuadDraw_CandidatePreview.ms',
+    'payload/MayaQuadDraw_Max2024/runtime/MayaQuadDraw_Recognizer.ms',
+    'payload/MayaQuadDraw_Max2024/plugins/MayaQuadDrawNativeBridge_v16.dlx'
+)
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $stream=[IO.File]::Open($archivePath,[IO.FileMode]::CreateNew)

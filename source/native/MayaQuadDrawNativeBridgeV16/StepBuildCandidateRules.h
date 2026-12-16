@@ -53,6 +53,10 @@ namespace mqd_stepbuild
         {
             if (Valid(id)) vertices[static_cast<size_t>(id)].facingFaceSeed = true;
         }
+        bool Loose(int id) const { return Valid(id) && !vertices[static_cast<size_t>(id)].hasFace; }
+        bool Internal(int id) const {
+            return Valid(id) && !Loose(id) && !vertices[static_cast<size_t>(id)].hasOpenEdge;
+        }
         bool SourceEligible(int id, bool dead, bool hidden) const
         {
             if (!Valid(id) || dead || hidden) return false;
